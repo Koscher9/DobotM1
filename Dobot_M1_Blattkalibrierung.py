@@ -1,8 +1,28 @@
-"""Blattkalibrierung, Formen und SVG-Mittellinien für den klassischen Dobot M1.
+"""Zeichenprogramm 2.0 für den klassischen Dobot M1. Python 3.8+ mit Tkinter.
 
-Windows: py Dobot_M1_Blattkalibrierung.py
-Die App liest Positionen und exportiert ein M1Studio-Script. Beim Start in
-M1Studio hebt das Script den Stift bei Bedarf an und fährt zur Kontur.
+Windows: py Dobot_M1_Blattkalibrierung_v2_0.py
+
+Erster Trockenlauf:
+1. Unter Einrichtung das Blattprofil laden. Armorientierung, Referenz und
+   eine über dem gesamten Blatt freie Fahrhöhe am eigenen Aufbau prüfen.
+2. Unter Bearbeiten die SVG importieren. Am Motiv ziehen, mit einer Ecke
+   proportional skalieren. Die orange Simulation läuft nur auf dem Bildschirm.
+3. Trockenlauf wählen und das M1Studio-Script speichern. Der Trockenlauf am
+   Roboter ist eine reale Bewegung. Nur mit wirksamem Not-Halt und freiem
+   Arbeitsbereich in M1Studio starten. Die App selbst sendet nur GetPose.
+4. Zuerst MOVL mit 1 % testen. CP mit einem zentrischen, rotationssymmetrischen
+   Stift separat auf Fahrhöhe prüfen. CP erlaubt keine Vorgabe von R im Strich.
+   Beim Öffnen eines Projekts ist der vorbereitete Auftrag immer ein Trockenlauf.
+
+CP setzt die klassische M1-API, CP-fähige Firmware und die passenden ctypes-
+Strukturen in M1Studio voraus. Die App nutzt keine zusätzliche Roboter-DLL.
+MOVL puffert Einzelbefehle. CP plant aufeinanderfolgende CP-Ziele voraus.
+Bei einer belegten UDP-Adresse, einer ausbleibenden oder ungültigen Antwort
+veraltet die Anzeige. Bei Konflikten mit M1Studio die Liveabfrage ausschalten.
+
+Quellen (klassischer M1):
+https://download.dobot.cc/development-protocol/dobot-m1/pdf/en/Dobot-M1-API-Description.pdf
+https://download.dobot.cc/development-protocol/dobot-m1/pdf/en/Dobot-M1-Communication-Protocol-V1.1.pdf
 """
 
 import ipaddress
@@ -15,11 +35,13 @@ import socket
 import struct
 import tempfile
 import threading
+from textwrap import indent
 import time
 import tkinter as tk
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from itertools import combinations
+from bisect import bisect_left
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -33,6 +55,8 @@ MIN_HEIGHT_DIFFERENCE = 0.2
 SHAPES = ("Linie", "Kreis", "Quadrat", "Dreieck")
 CIRCLE_MAX_DEVIATION_MM = 0.03
 SVG_MODE = "SVG"
+VERSION = "2.0"
+SVG_CP = "CP · freie Drehung"
 SVG_ROTATIONS = ("0°", "90°", "180°", "270°")
 SVG_POINTWISE, SVG_BUFFERED = "Punktweise", "Zügig (MOVL)"
 SVG_MAX_BYTES = 2 * 1024 * 1024
@@ -65,22 +89,6 @@ class SvgPlacement:
 def svg_offset_fits(offset, limits, tolerance=0.0001):
     x, y = offset
     return all(nx * x + ny * y <= bound + tolerance for nx, ny, bound in limits)
-
-
-def clamp_svg_offset(offset, limits):
-    if svg_offset_fits(offset, limits):
-        return offset
-    x, y = offset
-    candidates = [(0.0, 0.0)]
-    for nx, ny, bound in limits:
-        beyond = nx * x + ny * y - bound
-        candidates.append((x - nx * beyond, y - ny * beyond))
-    for (ax, ay, a), (bx, by, b) in combinations(limits, 2):
-        determinant = ax * by - ay * bx
-        if abs(determinant) > EPS:
-            candidates.append(((a * by - ay * b) / determinant, (ax * b - a * bx) / determinant))
-    return min((point for point in candidates if svg_offset_fits(point, limits, EPS)),
-               key=lambda point: math.dist(point, offset))
 
 
 def svg_tokens(value):
@@ -140,6 +148,10 @@ def svg_stroke(data):
 def load_svg(path):
     with path.open("rb") as source:
         data = source.read(SVG_MAX_BYTES + 1)
+    return parse_svg(data)
+
+
+def parse_svg(data):
     if len(data) > SVG_MAX_BYTES:
         raise ValueError("Die SVG-Datei ist größer als 2 MB.")
     try:
@@ -306,11 +318,7 @@ def validate_path(path, polygon):
         validate_line(start, end, polygon)
 
 
-def place_svg(drawing, corners, margin, percentage, rotation, offset=(0.0, 0.0)):
-    if margin < 0 or not 0 < percentage <= 100:
-        raise ValueError("SVG-Rand ab 0 mm und Größe über 0 bis 100 % eingeben.")
-    a, b, d, c = (corners[key] for key in "ABDC")
-    frame = (a, b, d, c)
+def sheet_axes(frame):
     turns = [cross(start, end, frame[(index + 2) % 4])
              for index, (start, end) in enumerate(edges(frame))]
     if not (min(turns) > EPS or max(turns) < -EPS):
@@ -318,9 +326,20 @@ def place_svg(drawing, corners, margin, percentage, rotation, offset=(0.0, 0.0))
 
     direction = 1 if turns[0] > 0 else -1
     center = tuple(sum(point[axis] for point in frame) / 4 for axis in (0, 1))
+    a, b = frame[:2]
     top_length = math.dist(a, b)
     ux, uy = (b[0] - a[0]) / top_length, (b[1] - a[1]) / top_length
     vx, vy = -direction * uy, direction * ux
+    return center, (ux, uy), (vx, vy)
+
+
+def place_svg(drawing, corners, margin, percentage, rotation, offset=(0.0, 0.0), preview=False):
+    if margin < 0 or not 0 < percentage <= 1000:
+        raise ValueError("SVG-Rand ab 0 mm und Größe über 0 bis 1000 % eingeben.")
+    a, b, d, c = (corners[key] for key in "ABDC")
+    frame = (a, b, d, c)
+    center, (ux, uy), (vx, vy) = sheet_axes(frame)
+    direction = 1 if cross(a, b, d) > 0 else -1
     left, top, width, height = drawing.view_box
     cos, sin = ((1, 0), (0, 1), (-1, 0), (0, -1))[SVG_ROTATIONS.index(rotation)]
     if sin:
@@ -347,7 +366,7 @@ def place_svg(drawing, corners, margin, percentage, rotation, offset=(0.0, 0.0))
         raise ValueError("SVG-viewBox ist zu klein.")
     scale *= percentage / 100
     limits = tuple((nx, ny, available - extent * scale) for nx, ny, available, extent in edges_in_sheet)
-    if not svg_offset_fits(offset, limits):
+    if not preview and not svg_offset_fits(offset, limits):
         raise ValueError("Motiv überschreitet den eingestellten Blattrand. Position oder Größe korrigieren.")
     center = (center[0] + offset[0] * ux + offset[1] * vx,
               center[1] + offset[0] * uy + offset[1] * vy)
@@ -361,9 +380,9 @@ def place_svg(drawing, corners, margin, percentage, rotation, offset=(0.0, 0.0))
     strokes = []
     for index, stroke in enumerate(drawing.strokes, 1):
         points = tuple(mapped(*point) for point in stroke)
-        if any(math.dist(start, end) < 0.01 for start, end in zip(points, points[1:])):
-            raise ValueError(f"SVG-Strich {index} hat ein Segment unter 0,01 mm. Motiv größer einstellen oder SVG vereinfachen.")
-        validate_path(points, frame)
+        if any(start == end for start, end in zip(points, points[1:])):
+            raise ValueError(f"SVG-Strich {index} hat ein Segment unter der Koordinatenauflösung. Motiv größer einstellen oder SVG vereinfachen.")
+        # A convex frame contains every segment when its enclosing rectangle fits.
         strokes.append(points)
     return SvgPlacement(tuple(strokes), 2 * half_width * scale, 2 * half_height * scale,
                         center, (ux, uy), (vx, vy), limits)
@@ -458,7 +477,9 @@ for index, point in enumerate(contour, 1):
     return m1_program(path[0], travel_z, write_z, rotation, orientation, shape, contour_tolerance, contour)
 
 
-def m1_svg_script(strokes, travel_z, write_z, rotation, orientation, buffered_speed=None):
+def m1_svg_script(strokes, travel_z, write_z, rotation, orientation, buffered_speed=None, acceleration=1, cp=False, point_speed=1):
+    if buffered_speed is None and (cp or not 1 <= point_speed <= 5 or not 1 <= acceleration <= 5):
+        raise ValueError("Ungültige Parameter für den punktweisen MOVL-Modus.")
     point_rows = []
     for stroke in strokes:
         points = [f"({x:.4f}, {y:.4f})" for x, y in stroke]
@@ -472,10 +493,13 @@ def m1_svg_script(strokes, travel_z, write_z, rotation, orientation, buffered_sp
                   minimum_z=safe_z if write_z is None else None, xy_tolerance=0.08, verbose=False)
 """
     else:
-        if not 1 <= buffered_speed <= 5 or int(buffered_speed) != buffered_speed:
-            raise ValueError("MOVL-Tempo als ganze Zahl von 1 bis 5 % eingeben.")
-        setup = buffered_movl_setup()
+        if not cp and not 1 <= buffered_speed <= 5:
+            raise ValueError("MOVL-Tempo von 1 bis 5 % eingeben.")
+        if not (1 <= acceleration <= (60 if cp else 5)) or cp and not 1 <= buffered_speed <= 20:
+            raise ValueError("Bewegungsparameter außerhalb des Bereichs.")
+        setup = buffered_setup(cp, buffered_speed, acceleration)
         traverse = "    move_buffered(stroke[1:], height, label)\n"
+    lift_r = "read_pose()[3]" if cp else "rotation"
     contour = f"""strokes = (
 {drawing}
 )
@@ -495,30 +519,50 @@ for index, stroke in enumerate(strokes, 1):
         move_line(first + (write_z, rotation), label + " - Stift absenken", xy_tolerance=0.08, verbose=False)
     height = travel_z if write_z is None else write_z
 {traverse}    if write_z is not None:
-        move_line(last + (travel_z, rotation), label + " - Stift anheben",
+        move_line(last + (travel_z, {lift_r}), label + " - Stift anheben",
                   minimum_z=safe_z, xy_tolerance=0.08, verbose=False)
 """
     return m1_program(strokes[0][0], travel_z, write_z, rotation, orientation,
-                      "SVG (MOVL)" if setup else SVG_MODE, 0.08, contour,
-                      require_travel_height=True, setup=setup, velocity_ratio=int(buffered_speed or 1))
+                      "SVG (CP)" if cp else ("SVG (MOVL)" if setup else SVG_MODE), 0.08, contour,
+                      require_travel_height=True, setup=setup, velocity_ratio=1 if cp else buffered_speed or point_speed,
+                      acceleration_ratio=1 if cp else acceleration)
 
 
-def buffered_movl_setup():
-    return """from ctypes import byref, c_uint64
+def buffered_setup(cp, speed, acceleration):
+    return f"continuous = {cp!r}\nfeed = {speed!r}\naccel = {acceleration!r}\n" + """from ctypes import byref, c_uint64
 
 # Call the native queue API to handle failures without indefinite wrapper retries.
 max_pending = 8
 try:
-    segment = dType.PTPCmd()
-    segment.ptpMode = 2
+    if continuous:
+        segment = dType.CPCmd()
+        check_fields(segment, ("cpMode", "x", "y", "z", "velocity"))
+        segment.cpMode = 1
+        segment.velocity = 0
+        settings = dType.CPParams()
+        velocity_field = "juncitionVel" if hasattr(settings, "juncitionVel") else "junctionVel"
+        check_fields(settings, ("planAcc", "acc", velocity_field, "realTimeTrack"))
+        settings.planAcc = settings.acc = accel
+        setattr(settings, velocity_field, feed)
+        settings.realTimeTrack = 0
+        for name in ("SetCPCmd", "SetCPParams", "SetQueuedCmdStopExec", "SetQueuedCmdStartExec"):
+            if not callable(getattr(api, name)):
+                raise AttributeError(name)
+        send_segment = api.SetCPCmd
+    else:
+        segment = dType.PTPCmd()
+        check_fields(segment, ("ptpMode", "x", "y", "z", "rHead"))
+        segment.ptpMode = 2
+        send_segment = api.SetPTPCmd
     end_marker = dType.WAITCmd()
+    check_fields(end_marker, ("waitTime",))
     end_marker.waitTime = 20
     for name in ("SetPTPCmd", "SetWAITCmd", "GetQueuedCmdCurrentIndex",
                  "SetQueuedCmdForceStopExec", "SetQueuedCmdClear"):
         if not callable(getattr(api, name)):
             raise AttributeError(name)
 except AttributeError as error:
-    raise RuntimeError("MOVL-Queue in dieser M1Studio-Installation nicht verfuegbar: " + str(error))
+    raise RuntimeError("Befehlsqueue in dieser M1Studio-Installation nicht verfuegbar: " + str(error))
 
 
 def queue_check(result, label):
@@ -528,7 +572,7 @@ def queue_check(result, label):
 
 def motion_index():
     index = c_uint64()
-    queue_check(api.GetQueuedCmdCurrentIndex(byref(index)), "MOVL-Queue lesen")
+    queue_check(api.GetQueuedCmdCurrentIndex(byref(index)), "Befehlsqueue lesen")
     return index.value
 
 
@@ -540,7 +584,7 @@ def drawing_pose(height, label):
     if abs(pose[2] - height) > 0.12:
         raise RuntimeError(label + ": Z weicht ab (Soll %.4f mm, Ist %.4f mm)."
                            % (height, pose[2]))
-    if abs(pose[3] - rotation) > 0.3:
+    if not continuous and angle_distance(pose[3], rotation) > 0.3:
         raise RuntimeError(label + ": R weicht ab (Soll %.4f Grad, Ist %.4f Grad)."
                            % (rotation, pose[3]))
     return pose
@@ -549,72 +593,111 @@ def drawing_pose(height, label):
 def wait_for_queue(last, backlog, height, label):
     deadline = time.monotonic() + 60
     previous = -1
+    previous_xy = None
+    absolute_deadline = time.monotonic() + 900
     while True:
         completed = motion_index()
         pose = drawing_pose(height, label)
         if last - completed <= backlog:
             return pose
         now = time.monotonic()
-        if completed > previous:
+        if now >= absolute_deadline:
+            raise RuntimeError(label + ": Keine Freigabe innerhalb von 15 Minuten.")
+        if completed > previous or previous_xy is None or max(abs(pose[i] - previous_xy[i]) for i in (0, 1)) > 0.03:
             previous = completed
+            previous_xy = pose[:2]
             deadline = now + 60
         elif now >= deadline:
-            raise RuntimeError(label + ": MOVL-Queue macht keinen Fortschritt (Index %d / %d)."
+            raise RuntimeError(label + ": Befehlsqueue macht keinen Fortschritt (Index %d / %d)."
                                % (completed, last))
         time.sleep(0.025)
 
 
 def move_buffered(points, height, label):
     drawing_pose(height, label)
-    try:
-        last = motion_index()
-        for x, y in points:
-            wait_for_queue(last, max_pending - 1, height, label)
-            segment.x, segment.y, segment.z, segment.rHead = x, y, height, rotation
-            index = c_uint64()
-            queue_check(api.SetPTPCmd(byref(segment), 1, byref(index)), label + " - MOVL-Segment")
-            if index.value <= last:
-                raise RuntimeError(label + ": MOVL-Segment hat keinen gueltigen Queue-Index.")
-            last = index.value
-        wait_for_queue(last, max_pending - 1, height, label)
+    last = motion_index()
+    completed = last
+    if continuous:
+        queue_check(api.SetQueuedCmdStopExec(), label + " - CP vorbereiten")
+    for i, (x, y) in enumerate(points):
+        if (not continuous or i >= max_pending) and last - completed >= max_pending:
+            wait_for_queue(last, max_pending // 2, height, label)
+            completed = motion_index()
+        segment.x, segment.y, segment.z = x, y, height
+        if not continuous:
+            segment.rHead = rotation
         index = c_uint64()
-        queue_check(api.SetWAITCmd(byref(end_marker), 1, byref(index)), label + " - Strichende vormerken")
+        queue_check(send_segment(byref(segment), 1, byref(index)), label + " - Bahnsegment")
         if index.value <= last:
-            raise RuntimeError(label + ": Strichende hat keinen gueltigen Queue-Index.")
-        pose = wait_for_queue(index.value, 0, height, label)
-        target = points[-1] + (height, rotation)
-        if not at_target(pose, target, (0.08, 0.08, 0.05, 0.2)):
-            raise RuntimeError(label + ": Strichende nicht erreicht. Soll XYZR=(%.4f, %.4f, %.4f, %.4f), "
-                               "Ist XYZR=(%.4f, %.4f, %.4f, %.4f)." % (target + tuple(pose[:4])))
-    except BaseException:
-        stop = api.SetQueuedCmdForceStopExec()
-        clear = api.SetQueuedCmdClear()
-        if stop != 0 or clear != 0:
-            print("MOVL-Queue: Stopp/Leeren nicht bestaetigt (Fehler %s/%s)." % (stop, clear))
-        raise
+            raise RuntimeError(label + ": Bahnsegment hat keinen gueltigen Queue-Index.")
+        last = index.value
+        if continuous and i + 1 == min(len(points), max_pending):
+            queue_check(api.SetQueuedCmdStartExec(), label + " - CP starten")
+    wait_for_queue(last, max_pending - 1, height, label)
+    index = c_uint64()
+    queue_check(api.SetWAITCmd(byref(end_marker), 1, byref(index)), label + " - Strichende vormerken")
+    if index.value <= last:
+        raise RuntimeError(label + ": Strichende hat keinen gueltigen Queue-Index.")
+    pose = wait_for_queue(index.value, 0, height, label)
+    # The controller reports the executing index. Give feedback a bounded
+    # settling interval and require three consecutive endpoint samples.
+    deadline = time.monotonic() + 2
+    confirmed = 0
+    while time.monotonic() < deadline:
+        target = points[-1] + (height, pose[3] if continuous else rotation)
+        confirmed = confirmed + 1 if at_target(pose, target, (0.08, 0.08, 0.05, 0.2)) else 0
+        if confirmed >= 3:
+            return
+        time.sleep(0.04)
+        pose = drawing_pose(height, label)
+    raise RuntimeError(label + ": Strichende nicht erreicht. Soll XYZR=(%.4f, %.4f, %.4f, %.4f), "
+                       "Ist XYZR=(%.4f, %.4f, %.4f, %.4f)." % (target + tuple(pose[:4])))
 
 
 """
 
 
 def m1_program(first, travel_z, write_z, rotation, orientation, shape, contour_tolerance, contour,
-               require_travel_height=False, setup="", velocity_ratio=1):
+               require_travel_height=False, setup="", velocity_ratio=1, acceleration_ratio=1):
     start = ", ".join(f"{value:.4f}" for value in (*first, travel_z, rotation))
     min_z = "minimum_z=start[2] - 0.02, " if require_travel_height else ""
     mode = "Trockenlauf" if write_z is None else "Zeichnen"
-    return f"""# Klassischer Dobot M1 / M1Studio - {mode}: {shape}
+    cp_configuration = ('checked(api.SetCPParams(byref(settings), 0, byref(c_uint64())), "CP-Parameter")\n'
+                        if shape == "SVG (CP)" else "")
+    program = f"""# Dobot Zeichenprogramm v2.0 / Klassischer Dobot M1 / M1Studio - {mode}: {shape}
 # Hardware-Not-Halt pruefen. Arbeitsbereich und Anfahrt muessen frei sein.
 # Zeichenlauf erst nach erfolgreichem Trockenlauf und gepruefter Schreibhoehe.
 import time
+import struct
+from ctypes import byref, c_uint64, sizeof, string_at
 
 start = ({start})
 orientation = {orientation}
 tolerance = (0.2, 0.2, 0.05, 0.2)
 
 
+def checked(code, operation):
+    if code != 0:
+        raise RuntimeError(operation + ": DLL-Fehlercode %s" % code)
+
+
+def check_fields(obj, fields):
+    for field in fields:
+        if not hasattr(type(obj), field):
+            raise RuntimeError("M1Studio-DLL: Feld fehlt: " + field)
+
+
+def angle_distance(a, b):
+    return abs((a - b + 180) % 360 - 180)
+
+
 def read_pose():
-    pose = dType.GetPose(api)
-    if pose is None or len(pose) < 8 or not all(abs(value) < 5000 for value in pose[:8]):
+    data = dType.Pose()
+    if sizeof(data) != 32:
+        raise RuntimeError("Unerwartetes Pose-Format. Klassische M1-DLL pruefen.")
+    checked(api.GetPose(byref(data)), "GetPose")
+    pose = struct.unpack("<8f", string_at(byref(data), 32))
+    if not all(abs(value) < 5000 for value in pose):
         raise RuntimeError("Keine plausible Pose. Zustand in M1Studio pruefen.")
     if abs(pose[4]) >= 85 or abs(pose[5]) >= 135 or not 10 <= pose[6] <= 235:
         raise RuntimeError("Gelenk an der Achsgrenze. Aktive Alarme in M1Studio pruefen.")
@@ -624,7 +707,7 @@ def read_pose():
 
 
 def at_target(pose, target, window):
-    return all(abs(pose[i] - target[i]) <= window[i] for i in range(4))
+    return all(abs(pose[i] - target[i]) <= window[i] for i in range(3)) and angle_distance(pose[3], target[3]) <= window[3]
 
 
 def move_line(target, label, skip_if_close=False, minimum_z=None, xy_tolerance=0.2, verbose=True):
@@ -639,11 +722,18 @@ def move_line(target, label, skip_if_close=False, minimum_z=None, xy_tolerance=0
                    for i in range(4))
     if verbose:
         print(label)
-    dType.SetPTPCmd(api, 2, target[0], target[1], target[2], target[3], 1)
+    ptp.x, ptp.y, ptp.z, ptp.rHead = target
+    checked(api.SetPTPCmd(byref(ptp), 1, byref(c_uint64())), label)
     confirmed = 0
-    for _ in range(600):
+    deadline = time.monotonic() + 60
+    previous_pose = pose
+    absolute_deadline = time.monotonic() + 900
+    while time.monotonic() < min(deadline, absolute_deadline):
         time.sleep(0.1)
         pose = read_pose()
+        if not at_target(pose, previous_pose, (0.03, 0.03, 0.03, 0.1)):
+            previous_pose = pose
+            deadline = time.monotonic() + 60
         if at_target(pose, target, window) and (minimum_z is None or pose[2] >= minimum_z):
             confirmed += 1
             if confirmed == 3:
@@ -654,7 +744,18 @@ def move_line(target, label, skip_if_close=False, minimum_z=None, xy_tolerance=0
                        "Ist XYZR=(%.4f, %.4f, %.4f, %.4f)." % (target + tuple(pose[:4])))
 
 
-{setup}current = read_pose()
+{setup}# Resolve all symbols and validate structure members before the first motion.
+for name in ("GetPose", "SetArmOrientation", "SetPTPCommonParams", "SetPTPCmd",
+             "GetQueuedCmdCurrentIndex", "SetQueuedCmdForceStopExec", "SetQueuedCmdClear"):
+    if not callable(getattr(api, name, None)):
+        raise RuntimeError("M1Studio-DLL: Funktion fehlt: " + name)
+ptp = dType.PTPCmd()
+check_fields(ptp, ("ptpMode", "x", "y", "z", "rHead"))
+ptp.ptpMode = 2
+common = dType.PTPCommonParams()
+check_fields(common, ("velocityRatio", "accelerationRatio"))
+common.velocityRatio, common.accelerationRatio = {velocity_ratio}, {acceleration_ratio}
+current = read_pose()
 time.sleep(0.2)
 resting_pose = read_pose()
 if not at_target(resting_pose, current, (0.05, 0.05, 0.05, 0.05)):
@@ -662,14 +763,36 @@ if not at_target(resting_pose, current, (0.05, 0.05, 0.05, 0.05)):
 current = resting_pose
 # Hoeheren Ausgangspunkt beibehalten. Absenken erfolgt erst direkt am Start.
 approach_z = max(current[2], start[2])
-dType.SetArmOrientation(api, orientation, 1)
-dType.SetPTPCommonParams(api, {velocity_ratio}, 1, 1)
+"""
+    motion = f"""{cp_configuration}checked(api.SetArmOrientation(orientation, 1, byref(c_uint64())), "Armorientierung")
+parameter_index = c_uint64()
+checked(api.SetPTPCommonParams(byref(common), 1, byref(parameter_index)), "MOVL-Parameter")
+if not parameter_index.value:
+    raise RuntimeError("Kein bestaetigter Index fuer die Bewegungsparameter.")
+deadline = time.monotonic() + 8
+while True:
+    current_index = c_uint64()
+    checked(api.GetQueuedCmdCurrentIndex(byref(current_index)), "Parameterfreigabe lesen")
+    if current_index.value == parameter_index.value:
+        break
+    if current_index.value > parameter_index.value or time.monotonic() >= deadline:
+        raise RuntimeError("Parameter nicht freigegeben. Queue und weitere Auftraege in M1Studio pruefen.")
+    time.sleep(0.04)
 move_line((current[0], current[1], approach_z, current[3]), "Stift auf Anfahrhoehe anheben",
           True, start[2] - 0.02)
 move_line((start[0], start[1], approach_z, start[3]), "Startpunkt anfahren", True,
           {min_z}xy_tolerance={contour_tolerance})
 move_line(start, "Fahrhoehe am Start einstellen", True, {min_z}xy_tolerance={contour_tolerance})
 {contour}print("Fertig")
+"""
+
+
+    return program + "try:\n" + indent(motion, "    ") + """except BaseException:
+    stop = api.SetQueuedCmdForceStopExec()
+    clear = api.SetQueuedCmdClear()
+    if stop != 0 or clear != 0:
+        print("Queue-Stopp/Leeren nicht bestaetigt (Fehler %s/%s)." % (stop, clear))
+    raise
 """
 
 
@@ -697,7 +820,7 @@ def read_pose(ip, remote_port, local_port):
                 packet, sender = client.recvfrom(4096)
             except socket.timeout:
                 break
-            if sender[0] == ip:
+            if sender == (ip, remote_port):
                 return decode_pose(packet)
     raise ValueError("Keine GetPose-Antwort. IP und Ports prüfen oder XYZR manuell übernehmen.")
 
@@ -716,7 +839,7 @@ class CalibrationApp:
         self.svg_travel = tk.BooleanVar(value=False)
         self.svg_right = tk.StringVar(value="0")
         self.svg_down = tk.StringVar(value="0")
-        self.svg_motion = tk.StringVar(value=SVG_POINTWISE)
+        self.svg_motion = tk.StringVar(value=SVG_BUFFERED)
         self.svg_speed = tk.StringVar(value="1")
         self.svg_placement = None
         self.svg_drag = None
@@ -733,7 +856,6 @@ class CalibrationApp:
         self.status = tk.StringVar(value="Vier Eckpunkte eintragen oder einzeln über LAN lesen.")
         self.details = tk.StringVar()
         self.path_details = tk.StringVar()
-        self.read_buttons = []
         self.export_buttons = []
         self.profile_revision = 0
         self.selected_endpoint = 0
@@ -742,7 +864,8 @@ class CalibrationApp:
         self.polygon = None
         self.redraw_pending = False
 
-        root.title("Dobot M1 · Zeichenprogramm")
+        self.init_editor()
+        root.title("Dobot M1 · Zeichenprogramm 2.0")
         root.geometry("1090x730")
         root.minsize(910, 630)
         root.configure(background="#eef3f8")
@@ -760,19 +883,22 @@ class CalibrationApp:
 
         main = ttk.Frame(root, padding=(15, 10))
         main.pack(fill="both", expand=True)
-        ttk.Label(main, text="Dobot M1 · Zeichenprogramm", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(main, text="Blatt kalibrieren, Form wählen oder SVG öffnen").pack(anchor="w", pady=(0, 9))
-
-        body = ttk.Frame(main)
-        body.pack(fill="both", expand=True)
-        body.columnconfigure(1, weight=1)
-        body.rowconfigure(0, weight=1)
-        left = ttk.Frame(body)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
-        right = ttk.Frame(body)
-        right.grid(row=0, column=1, sticky="nsew")
+        ttk.Label(main, textvariable=self.status, style="Status.TLabel", anchor="w").pack(side="bottom", fill="x")
+        tabs = ttk.Notebook(main)
+        tabs.pack(fill="both", expand=True)
+        edit, live, setup = (ttk.Frame(tabs, padding=8) for _ in range(3))
+        for frame, title in ((edit, "Bearbeiten"), (live, "Liveansicht"), (setup, "Einrichtung")):
+            tabs.add(frame, text=title)
+        left, settings = ttk.Frame(setup), ttk.Frame(setup)
+        left.pack(side="left", anchor="n", padx=6)
+        settings.pack(side="left", anchor="n", padx=12)
         self.build_inputs(left)
-        self.build_plot(right)
+        self.build_settings(settings)
+        self.build_live(live)
+        self.build_toolbar(edit)
+        self.build_plot(edit)
+        self.bind_view()
+        self.root.after(100, self.live_tick)
 
         for variables in (*self.rows, *self.line_rows):
             for variable in variables:
@@ -835,8 +961,6 @@ class CalibrationApp:
         profile.pack(fill="x")
         ttk.Button(profile, text="Profil speichern", command=self.save_profile).pack(side="left")
         ttk.Button(profile, text="Profil öffnen", command=self.open_profile).pack(side="left", padx=6)
-        ttk.Label(left, textvariable=self.status, style="Status.TLabel", wraplength=392,
-                  justify="left").pack(anchor="w", pady=(7, 0))
 
     def build_plot(self, right):
         selector = ttk.Frame(right)
@@ -895,15 +1019,7 @@ class CalibrationApp:
             ttk.Entry(svg, textvariable=variable, width=6).grid(row=2, column=2 * column + 1, padx=(0, 10))
         ttk.Button(svg, text="Zentrieren", command=self.center_svg).grid(row=2, column=4, columnspan=2, sticky="w")
 
-        motion = ttk.Frame(svg)
-        motion.grid(row=3, column=0, columnspan=6, sticky="w", pady=(3, 0))
-        ttk.Label(motion, text="Fahrmodus").pack(side="left", padx=(0, 5))
-        ttk.Combobox(motion, textvariable=self.svg_motion, values=(SVG_POINTWISE, SVG_BUFFERED),
-                     width=13, state="readonly").pack(side="left")
-        ttk.Label(motion, text="Tempo [%]").pack(side="left", padx=(8, 4))
-        self.svg_speed_input = ttk.Entry(motion, textvariable=self.svg_speed, width=5)
-        self.svg_speed_input.pack(side="left")
-        self.show_speed_controls()
+        self.build_dimensions(svg)
         ttk.Checkbutton(svg, text="Fahrwege anzeigen", variable=self.svg_travel).grid(
             row=4, column=0, columnspan=6, sticky="w")
         self.preview = tk.Canvas(right, bg="#fff", height=270, highlightthickness=1,
@@ -915,8 +1031,8 @@ class CalibrationApp:
         self.preview.bind("<ButtonRelease-1>", self.end_plot_drag)
         self.show_shape_controls()
 
-        ttk.Label(right, textvariable=self.details, wraplength=460, justify="left").pack(anchor="w", pady=(5, 0))
-        ttk.Label(right, textvariable=self.path_details, wraplength=460, justify="left").pack(anchor="w", pady=(3, 0))
+        ttk.Label(right, textvariable=self.details, wraplength=850, justify="left").pack(anchor="w", pady=(5, 0))
+        ttk.Label(right, textvariable=self.path_details, wraplength=850, justify="left").pack(anchor="w", pady=(3, 0))
 
         mode = ttk.Frame(right)
         mode.pack(fill="x", pady=(5, 3))
@@ -954,7 +1070,17 @@ class CalibrationApp:
                 widget.grid()
 
     def show_speed_controls(self, *_args):
-        self.svg_speed_input.configure(state="normal" if self.svg_motion.get() == SVG_BUFFERED else "disabled")
+        mode = self.svg_motion.get()
+        if self.last_motion != mode:
+            self.motion_presets[self.last_motion] = (self.svg_speed.get(), self.acc.get())
+            self.last_motion = mode
+            speed, acceleration = self.motion_presets[mode]
+            self.svg_speed.set(speed)
+            self.acc.set(acceleration)
+        cp = mode == SVG_CP
+        self.motion_units.set("CP · Übergang 1–20 mm/s · Beschl. 1–60 mm/s²" if cp else
+                              "MOVL · Tempo und Beschleunigung je 1–5 %")
+        self.schedule_preview()
 
     def center_svg(self):
         self.svg_drag = None
@@ -970,17 +1096,20 @@ class CalibrationApp:
         except (OSError, ValueError) as error:
             messagebox.showerror("SVG öffnen", f"Die SVG konnte nicht geöffnet werden.\n{error}")
             return
+        self.history.clear()
+        self.future.clear()
+        self.svg_cache_key = None
         self.svg_drawing = drawing
         self.svg_name.set(Path(path).name)
-        self.center_svg()
+        self.fit_object(True)
         self.mode.set("Trockenlauf")
         self.shape.set(SVG_MODE)
+        self.last_transform = self.transform()
         self.schedule_preview()
         self.status.set(f"SVG geladen · {len(drawing.strokes)} Stiftstriche")
 
     def pose_button(self, parent, title, label, variables, axes):
         button = ttk.Button(parent, text=title, command=lambda: self.capture(label, variables, axes))
-        self.read_buttons.append(button)
         return button
 
     def schedule_preview(self, *_args):
@@ -1027,20 +1156,24 @@ class CalibrationApp:
         angle = 0 if shape == "Kreis" else number(self.angle.get())
         return shape_path(shape, center, size, angle)
 
-    def selected_svg(self, corners):
+    def selected_svg(self, corners, preview=False):
         if self.svg_drawing is None:
             raise ValueError("Eine SVG-Zeichnung öffnen.")
-        return place_svg(self.svg_drawing, corners, number(self.svg_margin.get()),
-                         number(self.svg_scale.get()), self.svg_rotation.get(),
-                         (number(self.svg_right.get()), number(self.svg_down.get())))
+        key = (id(self.svg_drawing), tuple(corners.items()), self.transform(), preview)
+        if self.svg_cache_key != key:
+            value = place_svg(self.svg_drawing, corners, number(self.svg_margin.get()),
+                              number(self.svg_scale.get()), self.svg_rotation.get(),
+                              (number(self.svg_right.get()), number(self.svg_down.get())), preview)
+            self.svg_cache_key, self.svg_cache_value = key, value
+        return self.svg_cache_value
 
     def selected_buffered_speed(self):
-        if self.svg_motion.get() != SVG_BUFFERED:
-            return None
+        cp = self.svg_motion.get() == SVG_CP
         speed = number(self.svg_speed.get())
-        if not 1 <= speed <= 5 or int(speed) != speed:
-            raise ValueError("MOVL-Tempo als ganze Zahl von 1 bis 5 % eingeben.")
-        return int(speed)
+        acc = number(self.acc.get())
+        if not 1 <= speed <= (20 if cp else 5) or not 1 <= acc <= (60 if cp else 5):
+            raise ValueError(self.motion_units.get())
+        return None if self.svg_motion.get() == SVG_POINTWISE else speed
 
     def update_preview(self):
         self.redraw_pending = False
@@ -1056,7 +1189,9 @@ class CalibrationApp:
                 raise ValueError("Vier Ecken mit X und Y eintragen.")
             if shape == SVG_MODE:
                 self.polygon, order = outline(corners, ORDERS[0])
-                svg = self.selected_svg(corners)
+                svg = self.selected_svg(corners, preview=True)
+                if not svg_offset_fits((number(self.svg_right.get()), number(self.svg_down.get())), svg.limits):
+                    raise ValueError("Motiv außerhalb des Zeichenbereichs · Export gesperrt")
             else:
                 self.polygon, order = outline(corners, self.order.get())
                 path = self.selected_path()
@@ -1069,13 +1204,21 @@ class CalibrationApp:
         except ValueError as error:
             geometry_error = str(error)
         self.svg_placement = svg
+        self.paths = svg.strokes if svg else ((path,) if path else ())
+        self.invalid = bool(geometry_error)
         self.draw_plot(corners, path, svg, geometry_error)
+        self.draw_live()
+        if svg:
+            for var, value in zip(self.dimensions, (svg.width, svg.height)):
+                if self.root.focus_get() not in self.dim_entries:
+                    var.set(f"{value:.3f}")
         if geometry_error:
             self.details.set(geometry_error)
         elif svg:
             length = sum(math.dist(a, b) for stroke in svg.strokes for a, b in zip(stroke, stroke[1:]))
             self.details.set(f"SVG-Fläche {svg.width:.1f} × {svg.height:.1f} mm · "
-                             f"{len(svg.strokes)} Striche · {length:.1f} mm Zeichenweg")
+                             f"{len(svg.strokes)} Striche · {sum(map(len, svg.strokes))} Punkte · {length:.1f} mm Zeichenweg · "
+                             f"{sum(math.dist(a[-1], b[0]) for a,b in zip(svg.strokes,svg.strokes[1:])):.1f} mm Leerfahrt")
         else:
             length = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
             self.details.set(f"Umriss {order} · Bahnlänge {length:.2f} mm")
@@ -1104,6 +1247,7 @@ class CalibrationApp:
         canvas = self.preview
         canvas.delete("all")
         plot = plot_bounds(canvas.winfo_width(), canvas.winfo_height(), tuple(corners.values()))
+        plot = self.view_plot(plot)
         self.plot = plot
         left, right = plot.left, plot.left + plot.width
         top, bottom = plot.top, plot.top + plot.height
@@ -1113,11 +1257,13 @@ class CalibrationApp:
             canvas.create_polygon(*contour, fill="#e6f1fd", outline="")
         for x in grid_ticks(plot.x_min, plot.width / plot.scale, plot.scale):
             px, _ = plot.to_screen(x, 0)
-            canvas.create_line(px, top, px, bottom, fill="#e5edf4")
+            if self.grid_on.get():
+                canvas.create_line(px, top, px, bottom, fill="#e5edf4")
             canvas.create_text(px, bottom + 12, text=f"{x:g}", fill="#40566b")
         for y in grid_ticks(plot.y_min, plot.height / plot.scale, plot.scale):
             _, py = plot.to_screen(0, y)
-            canvas.create_line(left, py, right, py, fill="#e5edf4")
+            if self.grid_on.get():
+                canvas.create_line(left, py, right, py, fill="#e5edf4")
             canvas.create_text(left - 8, py, text=f"{y:g}", anchor="e", fill="#40566b")
         canvas.create_line(left, bottom, right, bottom, fill="#506b85", arrow="last")
         canvas.create_line(left, bottom, left, top, fill="#506b85", arrow="last")
@@ -1139,6 +1285,7 @@ class CalibrationApp:
         if self.shape.get() == SVG_MODE:
             if svg:
                 self.draw_svg(svg.strokes)
+                self.draw_handles(svg, geometry_error)
             return
         if self.shape.get() != "Linie":
             self.draw_shape(path, color)
@@ -1210,6 +1357,11 @@ class CalibrationApp:
         return True
 
     def plot_press(self, event):
+        self.before_drag = self.transform()
+        handle = self.hit_handle(event)
+        if handle is not None:
+            self.resize_drag = (handle, self.svg_placement, self.transform())
+            return
         if not self.polygon:
             return
         if self.shape.get() == SVG_MODE:
@@ -1239,6 +1391,9 @@ class CalibrationApp:
             self.status.set("Punkt innerhalb des Umrisses anklicken.")
 
     def plot_drag(self, event):
+        if self.resize_drag:
+            self.resize_to(event)
+            return
         if not self.polygon:
             return
         if self.shape.get() == SVG_MODE:
@@ -1247,7 +1402,7 @@ class CalibrationApp:
                 (start_x, start_y), right, down = self.svg_drag
                 x, y = self.plot.to_world(event.x, event.y)
                 dx, dy = placement.sheet_delta(x - start_x, y - start_y)
-                right, down = clamp_svg_offset((right + dx, down + dy), placement.limits)
+                right, down = right + dx, down + dy
                 self.svg_right.set(f"{right:.4f}")
                 self.svg_down.set(f"{down:.4f}")
             return
@@ -1257,6 +1412,9 @@ class CalibrationApp:
             self.place_endpoint(self.drag_endpoint, event)
 
     def end_plot_drag(self, _event):
+        if self.before_drag is not None:
+            self.remember(self.before_drag)
+        self.before_drag = self.resize_drag = None
         self.svg_drag = None
         self.drag_endpoint = None
 
@@ -1284,47 +1442,431 @@ class CalibrationApp:
                 variable.set(value)
         self.status.set("Eckpunkte A, B, C, D aus der Zwischenablage übernommen.")
 
-    def capture(self, label, variables, axes):
+    def init_editor(self):
+        self.zoom = 1.0
+        self.pan = (0., 0.)
+        self.pan_origin = self.resize_drag = self.before_drag = None
+        self.history, self.future = [], []
+        self.grid_on = tk.BooleanVar(value=True)
+        self.sequence = tk.BooleanVar(value=False)
+        self.dimensions = [tk.StringVar(), tk.StringVar()]
+        self.dim_entries = []
+        self.acc = tk.StringVar(value="1")
+        self.motion_units = tk.StringVar()
+        self.last_motion = self.svg_motion.get()
+        self.motion_presets = {mode: ("1", "1") for mode in (SVG_CP, SVG_BUFFERED, SVG_POINTWISE)}
+        self.interval = tk.StringVar(value="1")
+        self.live_enabled = tk.BooleanVar(value=False)
+        self.live_state = tk.StringVar(value="Ausgeschaltet")
+        self.live_values = tk.StringVar(value="X —     Y —     Z —     R —")
+        self.sheet_position = tk.StringVar()
+        self.live_stamp = tk.StringVar(value="Letzte Messung —")
+        self.measurement = self.measured_at = None
+        self.fresh = self.busy = False
+        self.generation = 0
+        self.next_read = 0
+        self.response = queue.Queue()
+        self.capture_request = None
+        self.svg_cache_key = self.svg_cache_value = None
+        self.paths = ()
+        self.invalid = True
+        self.sim_rate = tk.DoubleVar(value=1)
+        self.sim_running = False
+        self.sim_segments = []
+        self.sim_lengths = []
+        self.sim_position = 0
+        self.sim_geometry = None
+        self.sim_clock = 0
+        self.last_transform = self.transform()
+        self.history_timer = None
+
+    def build_settings(self, parent):
+        group = ttk.LabelFrame(parent, text="SVG-Bewegung", padding=10)
+        group.pack(fill="x")
+        ttk.Combobox(group, textvariable=self.svg_motion, values=(SVG_BUFFERED, SVG_CP, SVG_POINTWISE),
+                     state="readonly", width=22).grid(row=0, column=0, columnspan=2, sticky="w")
+        for i, (label, var) in enumerate((("Geschwindigkeit", self.svg_speed), ("Beschleunigung", self.acc)), 1):
+            ttk.Label(group, text=label).grid(row=i, column=0, sticky="w")
+            ttk.Entry(group, textvariable=var, width=7).grid(row=i, column=1, sticky="w")
+        ttk.Label(group, textvariable=self.motion_units).grid(row=3, column=0, columnspan=2)
+        ttk.Label(group, text="CP nur für einen zentrischen, rotationssymmetrischen Stift. Die Drehung R kann sich im Strich ändern.",
+                  wraplength=310).grid(row=4, column=0, columnspan=2, sticky="w")
+        self.show_speed_controls()
+        self.acc.trace_add("write", self.schedule_preview)
+        ttk.Label(parent, text="Live-Abstand [s] · 0,25 bis 5").pack(anchor="w", pady=(10,0))
+        ttk.Entry(parent, textvariable=self.interval, width=8).pack(anchor="w")
+        ttk.Label(parent, text="PC-Port 0 wählt einen freien lokalen UDP-Port. Bei Konflikten mit M1Studio die Liveabfrage ausschalten.",
+                  wraplength=320).pack(anchor="w")
+
+    def build_toolbar(self, parent):
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x")
+        for label, cmd in (("Projekt öffnen", self.open_project), ("Projekt speichern", self.save_project),
+                           ("Rückgängig", lambda: self.undo(False)), ("Wiederholen", lambda: self.undo(True)),
+                           ("Gesamtes Blatt anzeigen", self.fit_view)):
+            ttk.Button(bar, text=label, command=cmd).pack(side="left", padx=2)
+        for label, var in (("mm-Raster", self.grid_on), ("Reihenfolge", self.sequence)):
+            ttk.Checkbutton(bar, text=label, variable=var, command=self.schedule_preview).pack(side="left")
+
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", pady=3)
+        ttk.Button(bar, text="Simulation starten", command=self.sim_start).pack(side="left")
+        ttk.Button(bar, text="Simulation pausieren", command=lambda: setattr(self,"sim_running",False)).pack(side="left")
+        ttk.Label(bar, text="Simulationstempo").pack(side="left", padx=5)
+        ttk.Scale(bar, from_=0.25, to=8, variable=self.sim_rate).pack(side="left")
+        ttk.Label(bar, text="Mausrad: Zoom   ·   Rechte Maustaste: Ansicht verschieben").pack(side="right")
+
+    def build_dimensions(self, parent):
+        bar = ttk.Frame(parent)
+        bar.grid(row=3, column=0, columnspan=8, sticky="w")
+        for i, title in enumerate(("Breite [mm]", "Höhe [mm]")):
+            ttk.Label(bar, text=title).pack(side="left")
+            e = ttk.Entry(bar, textvariable=self.dimensions[i], width=9)
+            e.pack(side="left", padx=(2,8))
+            self.dim_entries.append(e)
+            e.bind("<Return>", lambda ev, axis=i: self.set_dimension(axis))
+        for label, reset in (("Auf Blatt einpassen",False),("Transformation zurücksetzen",True)):
+            ttk.Button(bar, text=label, command=lambda r=reset: self.fit_object(r)).pack(side="left")
+        ttk.Label(parent, text="Maße mit Eingabe übernehmen · Versatz relativ zur Blattmitte").grid(row=5,column=0,columnspan=8,sticky="w")
+
+    def transform(self):
+        return tuple(v.get() for v in (self.svg_scale,self.svg_right,self.svg_down,self.svg_rotation,self.svg_margin))
+
+    def set_transform(self, values):
+        for var, value in zip((self.svg_scale,self.svg_right,self.svg_down,self.svg_rotation,self.svg_margin),values):
+            var.set(value)
+
+    def remember(self, before=None):
+        if self.history_timer:
+            self.root.after_cancel(self.history_timer)
+            self.history_timer = None
+        current = self.transform()
+        before = self.last_transform if before is None else before
+        if current != before and self.svg_drawing:
+            self.history.append(before)
+            self.history = self.history[-100:]
+            self.future.clear()
+        self.last_transform = current
+
+    def transform_changed(self, *_):
+        if self.history_timer:
+            self.root.after_cancel(self.history_timer)
+        self.history_timer = None if self.before_drag is not None else self.root.after(450,self.remember)
+
+    def undo(self, redo):
+        self.remember()
+        source, target = (self.future,self.history) if redo else (self.history,self.future)
+        if source:
+            target.append(self.transform())
+            self.set_transform(source.pop())
+            self.last_transform = self.transform()
+
+    def fit_object(self, reset):
+        self.center_svg()
+        self.svg_scale.set("100")
+        if reset:
+            self.svg_rotation.set("0°")
+            self.svg_margin.set("5")
+
+    def set_dimension(self, axis):
+        try:
+            p = self.selected_svg(self.corner_points(), preview=True)
+            value = number(self.dimensions[axis].get())
+            if value <= 0:
+                raise ValueError("Positives Maß eingeben.")
+            self.svg_scale.set("%.8f" % (number(self.svg_scale.get()) * value / (p.width,p.height)[axis]))
+            self.preview.focus_set()
+        except (ValueError, KeyError) as error:
+            self.status.set(str(error))
+
+    def bind_view(self):
+        c = self.preview
+        c.bind("<MouseWheel>", lambda e: self.zoom_at(e,1.2 if e.delta>0 else 1/1.2))
+        c.bind("<Button-4>", lambda e: self.zoom_at(e,1.2))
+        c.bind("<Button-5>", lambda e: self.zoom_at(e,1/1.2))
+        c.bind("<ButtonPress-3>", lambda e: setattr(self,"pan_origin",(e.x,e.y,*self.pan)))
+        c.bind("<B3-Motion>", self.pan_view)
+        c.bind("<Motion>", self.hover)
+        for v in (self.svg_scale,self.svg_right,self.svg_down,self.svg_rotation,self.svg_margin):
+            v.trace_add("write",self.transform_changed)
+        for v in (self.ip,self.remote_port,self.local_port):
+            v.trace_add("write",self.connection_changed)
+
+    def view_plot(self, base):
+        s = base.scale*self.zoom
+        return Plot(base.left,base.top,base.width,base.height,
+                    base.x_min+base.width/2*(1/base.scale-1/s)+self.pan[0],
+                    base.y_min+base.height/2*(1/base.scale-1/s)+self.pan[1],s)
+
+    def fit_view(self):
+        self.zoom, self.pan = 1., (0.,0.)
+        self.schedule_preview()
+
+    def zoom_at(self, e, factor):
+        if not self.plot:
+            return
+        before = self.plot.to_world(e.x,e.y)
+        self.zoom = min(30,max(0.2,self.zoom*factor))
+        c = self.preview
+        base = plot_bounds(c.winfo_width(),c.winfo_height(),tuple(self.corner_points().values()))
+        after = self.view_plot(base).to_world(e.x,e.y)
+        self.pan = tuple(p+a-b for p,a,b in zip(self.pan,before,after))
+        self.schedule_preview()
+
+    def pan_view(self,e):
+        if self.pan_origin and self.plot:
+            x,y,px,py = self.pan_origin
+            self.pan = px-(e.x-x)/self.plot.scale, py+(e.y-y)/self.plot.scale
+            self.schedule_preview()
+
+    def handles(self,p):
+        return [tuple(p.center[i]+a*p.u[i]*p.width/2+b*p.v[i]*p.height/2 for i in (0,1))
+                for a,b in ((-1,-1),(1,-1),(1,1),(-1,1))]
+
+    def hit_handle(self,e):
+        if self.svg_placement and self.plot:
+            for i, point in enumerate(self.handles(self.svg_placement)):
+                if math.dist(self.plot.to_screen(*point),(e.x,e.y)) <= 9:
+                    return i
+        return None
+
+    def hover(self,e):
+        if self.svg_placement:
+            i = self.hit_handle(e)
+            p = self.svg_placement
+            x,y = self.plot.to_world(e.x,e.y)
+            u,v = p.sheet_delta(x-p.center[0],y-p.center[1])
+            cursor = "fleur" if abs(u)<=p.width/2 and abs(v)<=p.height/2 else "arrow"
+            if i is not None:
+                x,y = self.plot.to_screen(*self.handles(p)[i])
+                cx,cy = self.plot.to_screen(*p.center)
+                diagonal = (x - cx) * (y - cy) >= 0
+                if self.root.tk.call("tk", "windowingsystem") == "win32":
+                    cursor = "size_nw_se" if diagonal else "size_ne_sw"
+                else:
+                    cursor = "top_left_corner" if diagonal else "top_right_corner"
+            self.preview.configure(cursor=cursor)
+
+    def draw_handles(self,p,error):
+        points = [self.plot.to_screen(*q) for q in self.handles(p)]
+        color = "#b42c2c" if error else "#206eab"
+        self.preview.create_polygon(*points,fill="",outline=color,dash=(5,3))
+        for i,(x,y) in enumerate(points):
+            self.preview.create_rectangle(x-4,y-4,x+4,y+4,outline=color,
+                                          fill=color if self.resize_drag and self.resize_drag[0]==i else "white", activefill=color)
+        if self.sequence.get():
+            for i,stroke in enumerate(p.strokes,1):
+                self.preview.create_text(*self.plot.to_screen(*stroke[0]),text=str(i),anchor="sw",fill="#943f00")
+
+    def resize_to(self,e):
+        i,p,initial = self.resize_drag
+        corners = self.handles(p)
+        anchor = corners[(i+2)%4]
+        vector = tuple(a-b for a,b in zip(corners[i],anchor))
+        mouse = self.plot.to_world(e.x,e.y)
+        ratio = sum((x-y)*d for x,y,d in zip(mouse,anchor,vector))/sum(d*d for d in vector)
+        ratio = max(0.1/number(initial[0]), min(1000/number(initial[0]),ratio))
+        dx,dy = p.sheet_delta(*(d*(ratio-1)/2 for d in vector))
+        self.svg_scale.set(f"{number(initial[0])*ratio:.8f}")
+        self.svg_right.set(f"{number(initial[1])+dx:.8f}")
+        self.svg_down.set(f"{number(initial[2])+dy:.8f}")
+
+    def sim_start(self):
+        if self.invalid or not self.paths:
+            self.status.set("Für die Simulation zuerst ein gültiges Motiv platzieren.")
+            return
+        if self.sim_geometry != self.paths or not self.sim_lengths or self.sim_position >= self.sim_lengths[-1]:
+            self.sim_geometry = self.paths
+            self.sim_lengths, self.sim_segments = [], []
+            total = 0.
+            prev = None
+            for stroke in self.paths:
+                for i,point in enumerate(stroke):
+                    if prev is not None and point != prev:
+                        total += math.dist(prev,point)
+                        self.sim_lengths.append(total)
+                        self.sim_segments.append((prev,point,i==0))
+                    prev = point
+            self.sim_position = 0.
+        self.sim_clock = time.monotonic()
+        self.sim_running = bool(self.sim_lengths)
+
+    def sim_tick(self):
+        c = self.preview
+        c.delete("sim")
+        if self.sim_geometry != self.paths or self.invalid:
+            self.sim_running = False
+            self.sim_geometry = None
+            return
+        if not self.sim_lengths or self.plot is None:
+            return
+        now = time.monotonic()
+        if self.sim_running:
+            self.sim_position = min(self.sim_lengths[-1],self.sim_position+(now-self.sim_clock)*25*self.sim_rate.get())
+            self.sim_running = self.sim_position < self.sim_lengths[-1]
+        self.sim_clock = now
+        i = bisect_left(self.sim_lengths,self.sim_position)
+        a,b,travel = self.sim_segments[i]
+        fraction = 1-(self.sim_lengths[i]-self.sim_position)/math.dist(a,b)
+        x,y = self.plot.to_screen(*(v+(w-v)*fraction for v,w in zip(a,b)))
+        c.create_oval(x-4,y-4,x+4,y+4,fill="#dd7800",tags="sim")
+        c.create_text(x+8,y,text="Simulation · "+("Fahrt" if travel else "Strich"),anchor="w",tags="sim",fill="#934900")
+
+    def build_live(self,parent):
+        ttk.Checkbutton(parent,text="Echte Position über LAN lesen",variable=self.live_enabled,
+                        command=self.connection_changed).pack(anchor="w")
+        self.pose_label = ttk.Label(parent, textvariable=self.live_values, font=("TkDefaultFont", 16, "bold"))
+        self.pose_label.pack(anchor="w")
+        ttk.Label(parent, textvariable=self.sheet_position).pack(anchor="w")
+        ttk.Label(parent,textvariable=self.live_state).pack(anchor="w")
+        ttk.Label(parent,textvariable=self.live_stamp).pack(anchor="w")
+        self.live_canvas = tk.Canvas(parent,bg="white",height=350)
+        self.live_canvas.pack(fill="both",expand=True)
+        self.live_canvas.bind("<Configure>",lambda _:self.draw_live())
+
+    def connection_changed(self,*_):
+        self.generation += 1
+        self.fresh = False
+        self.next_read = 0
+        self.live_state.set("Warte auf Messung" if self.live_enabled.get() else "Abfrage aus")
+        if self.measurement:
+            self.live_state.set(self.live_state.get()+" · letzte Messung veraltet")
+
+    def live_period(self):
+        period = number(self.interval.get())
+        if not 0.25 <= period <= 5:
+            raise ValueError("Abfrageabstand zwischen 0,25 und 5 Sekunden einstellen.")
+        return period
+
+    def capture(self,label,variables,axes):
+        if self.capture_request:
+            self.status.set("Eine Positionsübernahme läuft bereits.")
+            return
+        self.status.set(label + " · Position wird gelesen …")
+        self.capture_request = (label,variables,axes,self.profile_revision,tuple(v.get() for v in variables),self.generation)
+        self.next_read = 0
+        self.start_read()
+
+    def start_read(self):
+        if self.busy:
+            return
         try:
             ip = str(ipaddress.IPv4Address(self.ip.get().strip()))
-            remote_port, local_port = int(self.remote_port.get()), int(self.local_port.get())
-            if not 1 <= remote_port <= 65535 or not 0 <= local_port <= 65535:
-                raise ValueError
-        except ValueError:
-            self.status.set("Bitte die IPv4-Adresse aus M1Studio und gültige UDP-Ports eingeben.")
+            remote,local = int(self.remote_port.get()),int(self.local_port.get())
+            if not 1<=remote<=65535 or not 0<=local<=65535:
+                raise ValueError("Ungültige UDP-Ports.")
+            period = self.live_period() if self.live_enabled.get() else 1
+        except ValueError as error:
+            self.live_error(str(error))
+            self.capture_request = None
+            self.next_read = time.monotonic()+1
             return
-        self.status.set(f"Lese {label} …")
-        for button in self.read_buttons:
-            button.state(["disabled"])
-        before = [var.get() for var in variables]
-        profile_revision = self.profile_revision
-        response = queue.Queue(maxsize=1)
-
+        generation = self.generation
+        self.busy = True
+        self.next_read = time.monotonic()+period
         def worker():
             try:
-                response.put(read_pose(ip, remote_port, local_port))
-            except (OSError, ValueError) as error:
-                response.put(error)
+                result = read_pose(ip,remote,local)
+            except (OSError,ValueError) as error:
+                result = error
+            self.response.put((generation,result,time.monotonic(),datetime.now()))
+        threading.Thread(target=worker,daemon=True).start()
 
-        def finish():
+    def live_error(self,msg):
+        self.fresh = False
+        self.live_state.set(("Veraltet · " if self.measurement else "Keine Messung · ")+msg)
+        if self.capture_request:
+            self.status.set(msg)
+
+    def live_tick(self):
+        try:
+            generation,result,stamp,wall = self.response.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            self.busy = False
+            if generation==self.generation:
+                if isinstance(result,Exception):
+                    self.live_error(str(result))
+                else:
+                    self.measurement,self.measured_at,self.fresh = result,stamp,True
+                    self.live_state.set("Messung empfangen")
+                    self.live_values.set("X %.3f mm     Y %.3f mm     Z %.3f mm     R %.3f°" % result)
+                    self.live_stamp.set("Letzte erfolgreiche Messung "+wall.strftime("%H:%M:%S"))
+                    if self.capture_request:
+                        label,variables,axes,rev,before,gen = self.capture_request
+                        if gen==generation and rev==self.profile_revision and before==tuple(v.get() for v in variables):
+                            for var,axis in zip(variables,axes):
+                                var.set(f"{result[axis]:.4f}")
+                            self.status.set(label+" übernommen.")
+                        else:
+                            self.status.set("Eingaben wurden geändert. Position bei Bedarf erneut lesen.")
+                self.capture_request = None
+            elif self.capture_request and self.capture_request[-1]!=self.generation:
+                self.capture_request = None
+        now = time.monotonic()
+        if self.fresh:
             try:
-                result = response.get_nowait()
-            except queue.Empty:
-                self.root.after(40, finish)
-                return
-            for button in self.read_buttons:
-                button.state(["!disabled"])
-            if isinstance(result, (OSError, ValueError)):
-                self.status.set(str(result))
-            elif self.profile_revision != profile_revision or [var.get() for var in variables] != before:
-                self.status.set("Die Felder wurden inzwischen bearbeitet. Pose bei Bedarf erneut lesen.")
-            else:
-                for variable, axis in zip(variables, axes):
-                    variable.set(f"{result[axis]:.4f}")
-                self.status.set(f"{label} übernommen.")
+                age_limit = self.live_period()+1.4
+            except ValueError:
+                age_limit = 1.4
+            if now-self.measured_at>age_limit:
+                self.live_error("Kein aktueller Messwert")
+        if (self.live_enabled.get() or self.capture_request) and now>=self.next_read:
+            self.start_read()
+        self.pose_label.configure(foreground="#006853" if self.fresh else "#757575")
+        self.update_sheet_position()
+        self.draw_marker(self.preview,self.plot)
+        self.draw_marker(self.live_canvas,getattr(self,"live_plot",None))
+        self.sim_tick()
+        self.root.after(80,self.live_tick)
 
-        threading.Thread(target=worker, daemon=True).start()
-        self.root.after(40, finish)
+    def update_sheet_position(self):
+        corners = self.corner_points()
+        text = ""
+        if self.measurement and len(corners) == 4:
+            try:
+                center, u, v = sheet_axes(tuple(corners[k] for k in "ABDC"))
+            except ValueError:
+                pass
+            else:
+                dx, dy = (self.measurement[i] - center[i] for i in (0, 1))
+                right = dx * u[0] + dy * u[1]
+                down = dx * v[0] + dy * v[1]
+                text = f"Relativ zur Blattmitte · rechts {right:.2f} mm · unten {down:.2f} mm"
+                if not self.fresh:
+                    text += " · veraltet"
+        self.sheet_position.set(text)
+
+    def draw_marker(self,c,plot):
+        c.delete("measured")
+        if not self.measurement or not plot:
+            return
+        pt = self.measurement[:2]
+        x,y = plot.to_screen(*pt)
+        outside = self.polygon and not inside(pt,self.polygon)
+        x = max(plot.left,min(x,plot.left+plot.width))
+        y = max(plot.top,min(y,plot.top+plot.height))
+        color = "#006853" if self.fresh else "#797979"
+        label = "Werkzeug" if self.fresh else "Veraltet"
+        if outside:
+            label += " · außerhalb des Blatts"
+        elif not plot.contains(*plot.to_screen(*pt)):
+            label += " · außerhalb der Ansicht"
+        c.create_line(x-8,y,x+8,y,fill=color,width=2,tags="measured")
+        c.create_line(x,y-8,x,y+8,fill=color,width=2,tags="measured")
+        left = x > c.winfo_width()/2
+        c.create_text(x+(-10 if left else 10),y,text=label,anchor="e" if left else "w",fill=color,tags="measured")
+
+    def draw_live(self):
+        c = self.live_canvas
+        c.delete("all")
+        self.live_plot = p = plot_bounds(c.winfo_width(),c.winfo_height(),tuple(self.corner_points().values()))
+        if self.polygon:
+            c.create_polygon(*[p.to_screen(*q) for q in self.polygon],fill="#e6f1fd",outline="#467aa9")
+        for stroke in self.paths:
+            c.create_line(*[p.to_screen(*q) for q in stroke],fill="#17394a" if not self.invalid else "#b42c2c")
+        self.draw_marker(c,p)
 
     def motion_settings(self):
         try:
@@ -1354,15 +1896,102 @@ class CalibrationApp:
             svg = self.selected_svg(corners)
             travel, writing, rotation = self.motion_settings()
             return m1_svg_script(svg.strokes, travel, writing, rotation, ORIENTATIONS[self.orientation.get()],
-                                 self.selected_buffered_speed())
+                                 self.selected_buffered_speed(), number(self.acc.get()), self.svg_motion.get() == SVG_CP, number(self.svg_speed.get()))
         polygon, _ = outline(corners, self.order.get())
         path = self.selected_path()
         validate_path(path, polygon)
         travel, writing, rotation = self.motion_settings()
         return m1_script(path, travel, writing, rotation, ORIENTATIONS[self.orientation.get()], shape)
 
-    def save_profile(self):
-        profile = {
+    def project_variables(self):
+        return {name:getattr(self,name) for name in (
+            "svg_scale","svg_right","svg_down","svg_rotation","svg_margin","svg_motion",
+            "svg_speed","acc","ip","local_port","remote_port","interval","svg_name","shape")}
+
+    def save_project(self):
+        target = filedialog.asksaveasfilename(title="Zeichenprojekt speichern", defaultextension=".json",
+                    initialfile="Dobot_M1_Projekt_v2_0.json",filetypes=[("Zeichenprojekt","*.json")])
+        if not target:
+            return
+        drawing = self.svg_drawing
+        project = {"application":"Dobot M1 Zeichenprogramm","version":VERSION,"profile":self.profile_data(),
+                   "settings":{k:v.get() for k,v in self.project_variables().items()},
+                   "view":{"zoom":self.zoom,"pan":self.pan,"grid":self.grid_on.get(),
+                           "sequence":self.sequence.get(),"travel":self.svg_travel.get(),"simulation_speed":self.sim_rate.get()},
+                   "drawing":None if drawing is None else {"viewBox":drawing.view_box,"strokes":drawing.strokes}}
+        self.write(target,json.dumps(project, ensure_ascii=False, allow_nan=False))
+
+    def open_project(self):
+        source = filedialog.askopenfilename(title="Zeichenprojekt öffnen",filetypes=[("Zeichenprojekt","*.json")])
+        if not source:
+            return
+        try:
+            if Path(source).stat().st_size>8_000_000:
+                raise ValueError("Projekt ist zu groß.")
+            project = json.loads(Path(source).read_text(encoding="utf-8-sig"))
+            if project["application"]!="Dobot M1 Zeichenprogramm" or project["version"]!=VERSION:
+                raise ValueError("Unbekanntes Projektformat.")
+            state, view = project["settings"], project["view"]
+            variables = self.project_variables()
+            if not all(isinstance(state[k],str) for k in variables):
+                raise ValueError("Ungültige Einstellungen.")
+            if (state["svg_rotation"] not in SVG_ROTATIONS or state["shape"] not in (*SHAPES,SVG_MODE)
+                    or state["svg_motion"] not in (SVG_POINTWISE,SVG_BUFFERED,SVG_CP)):
+                raise ValueError("Unbekannter Modus oder Drehwinkel.")
+            zoom, pan = float(view["zoom"]), tuple(map(float,view["pan"]))
+            if len(pan)!=2 or not all(math.isfinite(v) and abs(v)<1e9 for v in pan) or not 0.2<=zoom<=30 or not all(type(view[k]) is bool for k in ("grid","travel","sequence")):
+                raise ValueError("Ungültige Ansicht.")
+            sim_speed = number(view.get("simulation_speed", 1))
+            if not 0.25 <= sim_speed <= 8:
+                raise ValueError("Ungültiges Simulationstempo.")
+            geometry = project["drawing"]
+            drawing = None
+            if geometry is not None:
+                box = svg_numbers(geometry["viewBox"])
+                if len(box)!=4 or min(box[2:])<=0:
+                    raise ValueError("Ungültige SVG-Fläche.")
+                strokes = []
+                count = 0
+                for raw in geometry["strokes"]:
+                    points = tuple(svg_numbers(pair) for pair in raw)
+                    count += len(points)
+                    if (len(points)<2 or count>SVG_MAX_POINTS or any(len(p)!=2 or
+                        not box[0]<=p[0]<=box[0]+box[2] or not box[1]<=p[1]<=box[1]+box[3] for p in points)):
+                        raise ValueError("Ungültige Pfadgeometrie.")
+                    strokes.append(points)
+                if not strokes:
+                    raise ValueError("Leere Zeichnung.")
+                drawing = SvgDrawing(box,tuple(strokes))
+            self.apply_profile(project["profile"])
+        except (OSError,ValueError,KeyError,TypeError,OverflowError) as error:
+            messagebox.showerror("Projekt öffnen",str(error))
+            return
+        self.live_enabled.set(False)
+        self.connection_changed()
+        self.svg_cache_key = None
+        self.svg_drawing = drawing
+        for k,var in variables.items():
+            var.set(state[k])
+        self.zoom,self.pan = zoom,pan
+        self.sim_rate.set(sim_speed)
+        self.grid_on.set(view["grid"])
+        self.svg_travel.set(view["travel"])
+        self.sequence.set(view["sequence"])
+        self.history.clear()
+        self.future.clear()
+        self.last_transform = self.transform()
+        self.sim_geometry = None
+        self.sim_running = False
+        self.mode.set("Trockenlauf")
+        self.schedule_preview()
+        self.status.set("Projekt geöffnet · "+Path(source).name)
+
+    def profile_data(self):
+        presets = dict(self.motion_presets)
+        presets[self.svg_motion.get()] = (self.svg_speed.get(), self.acc.get())
+        return {
+            "movement": {"mode": self.svg_motion.get(), "presets": presets},
+            "connection": [var.get() for var in (self.ip, self.remote_port, self.local_port, self.interval)],
             "version": 3,
             "corners": {key: [var.get() for var in row] for key, row in zip("ABCD", self.rows)},
             "line": [[var.get() for var in row] for row in self.line_rows],
@@ -1376,9 +2005,12 @@ class CalibrationApp:
             "size": self.size.get(),
             "angle": self.angle.get(),
         }
+
+    def save_profile(self):
+        profile = self.profile_data()
         path = filedialog.asksaveasfilename(
             title="Blattprofil speichern", defaultextension=".json",
-            initialfile="Dobot_M1_Blattecken.json", filetypes=[("JSON-Profil", "*.json")],
+            initialfile="Dobot_M1_Blattprofil_v2_0.json", filetypes=[("JSON-Profil", "*.json")],
         )
         if path:
             self.write(path, json.dumps(profile, ensure_ascii=False, indent=2) + "\n")
@@ -1389,10 +2021,30 @@ class CalibrationApp:
             return
         try:
             profile = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            self.apply_profile(profile)
+        except (OSError, ValueError, TypeError, KeyError):
+            messagebox.showerror("Profil öffnen", "Ungültiges Blattprofil.")
+            return
+        self.status.set(f"Profil geöffnet · {Path(path).name}")
+
+    def apply_profile(self, profile):
+        try:
             version = profile["version"]
             rows = [profile["corners"][key] for key in "ABCD"]
             orientation = profile["orientation"]
             shape, center, size, angle = "Linie", ["", ""], "20", "0"
+            movement = profile.get("movement")
+            connection = profile.get("connection")
+            if movement is not None:
+                modes = (SVG_BUFFERED, SVG_CP, SVG_POINTWISE)
+                if movement["mode"] not in modes or set(movement["presets"]) != set(modes):
+                    raise ValueError
+                for values in movement["presets"].values():
+                    if not isinstance(values, (list, tuple)) or len(values) != 2 or not all(isinstance(v, str) for v in values):
+                        raise ValueError
+            if connection is not None and (not isinstance(connection, list) or len(connection) != 4
+                                           or not all(isinstance(v, str) for v in connection)):
+                raise ValueError
             if version == 1:
                 line, order, heights = [["", ""], ["", ""]], "Automatisch", ("", "", "")
             elif version in (2, 3):
@@ -1412,9 +2064,17 @@ class CalibrationApp:
                     if not isinstance(row, list) or len(row) != columns or not all(isinstance(value, str) for value in row):
                         raise ValueError
         except (OSError, ValueError, TypeError, KeyError):
-            messagebox.showerror("Profil öffnen", "Dieses Blattprofil ist nicht lesbar oder ungültig.")
-            return
+            raise ValueError("Ungültiges Blattprofil.") from None
 
+        if movement is not None:
+            self.svg_motion.set(movement["mode"])
+            self.motion_presets = dict(movement["presets"])
+            speed, acceleration = self.motion_presets[movement["mode"]]
+            self.svg_speed.set(speed)
+            self.acc.set(acceleration)
+        if connection is not None:
+            for var, value in zip((self.ip, self.remote_port, self.local_port, self.interval), connection):
+                var.set(value)
         self.profile_revision += 1
         for variables, values in zip((*self.rows, *self.line_rows), (*rows, *line)):
             for variable, value in zip(variables, values):
@@ -1429,8 +2089,6 @@ class CalibrationApp:
         self.mode.set("Trockenlauf")
         self.selected_endpoint = 0
         self.drag_endpoint = None
-        suffix = " · Linie, Stifthöhen und R neu festlegen." if version == 1 else ""
-        self.status.set(f"Profil geöffnet · {Path(path).name}{suffix}")
 
     def export_script(self):
         try:
@@ -1440,7 +2098,11 @@ class CalibrationApp:
             return
         mode = "Trockenlauf" if self.mode.get() == "Trockenlauf" else "Zeichnen"
         suffix = "_MOVL" if self.shape.get() == SVG_MODE and self.svg_motion.get() == SVG_BUFFERED else ""
-        name = f"M1_{self.shape.get()}_{mode}{suffix}.script"
+        if self.shape.get() == SVG_MODE and self.svg_motion.get() == SVG_CP:
+            suffix = "_CP"
+        if self.shape.get() == SVG_MODE and self.svg_motion.get() == SVG_POINTWISE:
+            suffix = "_MOVL_Punktweise"
+        name = f"Dobot_M1_{self.shape.get()}_{mode}{suffix}_v2_0.script"
         path = filedialog.asksaveasfilename(
             title="M1Studio-Script speichern", defaultextension=".script",
             initialfile=name, filetypes=[("M1Studio-Script", "*.script")],
