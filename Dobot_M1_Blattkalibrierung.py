@@ -1,6 +1,6 @@
-"""Zeichenprogramm 2.0 für den klassischen Dobot M1. Python 3.8+ mit Tkinter.
+"""Zeichenprogramm 2.1 für den klassischen Dobot M1. Python 3.8+ mit Tkinter.
 
-Windows: py Dobot_M1_Blattkalibrierung_v2_0.py
+Windows: Dobot_M1_Blattkalibrierung_v2_1.py
 
 Erster Trockenlauf:
 1. Unter Einrichtung das Blattprofil laden. Armorientierung, Referenz und
@@ -55,7 +55,10 @@ MIN_HEIGHT_DIFFERENCE = 0.2
 SHAPES = ("Linie", "Kreis", "Quadrat", "Dreieck")
 CIRCLE_MAX_DEVIATION_MM = 0.03
 SVG_MODE = "SVG"
-VERSION = "2.0"
+VERSION = "2.1"
+VERSION_SUFFIX = "v" + VERSION.replace(".", "_")
+CP_ENDPOINT_XY_MM = 0.12
+CP_ENDPOINT_STABILITY_MM = 0.02
 SVG_CP = "CP · freie Drehung"
 SVG_ROTATIONS = ("0°", "90°", "180°", "270°")
 SVG_POINTWISE, SVG_BUFFERED = "Punktweise", "Zügig (MOVL)"
@@ -477,11 +480,16 @@ for index, point in enumerate(contour, 1):
     return m1_program(path[0], travel_z, write_z, rotation, orientation, shape, contour_tolerance, contour)
 
 
-def m1_svg_script(strokes, travel_z, write_z, rotation, orientation, buffered_speed=None, acceleration=1, cp=False, point_speed=1):
+def m1_svg_script(strokes, travel_z, write_z, rotation, orientation, buffered_speed=None,
+                  acceleration=1, cp=False, point_speed=1, start_stroke=1):
+    if type(start_stroke) is not int or not 1 <= start_stroke <= len(strokes):
+        raise ValueError(f"Startstrich als ganze Zahl von 1 bis {len(strokes)} eingeben.")
+    total_strokes = len(strokes)
+    remaining_strokes = strokes[start_stroke - 1:]
     if buffered_speed is None and (cp or not 1 <= point_speed <= 5 or not 1 <= acceleration <= 5):
         raise ValueError("Ungültige Parameter für den punktweisen MOVL-Modus.")
     point_rows = []
-    for stroke in strokes:
+    for stroke in remaining_strokes:
         points = [f"({x:.4f}, {y:.4f})" for x, y in stroke]
         rows = [", ".join(points[index:index + 6]) + "," for index in range(0, len(points), 6)]
         point_rows.append("    (\n        " + "\n        ".join(rows) + "\n    ),")
@@ -498,8 +506,9 @@ def m1_svg_script(strokes, travel_z, write_z, rotation, orientation, buffered_sp
         if not (1 <= acceleration <= (60 if cp else 5)) or cp and not 1 <= buffered_speed <= 20:
             raise ValueError("Bewegungsparameter außerhalb des Bereichs.")
         setup = buffered_setup(cp, buffered_speed, acceleration)
-        traverse = "    move_buffered(stroke[1:], height, label)\n"
-    lift_r = "read_pose()[3]" if cp else "rotation"
+        result = "end_pose = " if cp else ""
+        traverse = f"    {result}move_buffered(stroke[1:], height, label)\n"
+    lift_target = "(end_pose[0], end_pose[1], travel_z, end_pose[3])" if cp else "last + (travel_z, rotation)"
     contour = f"""strokes = (
 {drawing}
 )
@@ -508,28 +517,32 @@ write_z = {repr(write_z)}
 rotation = {rotation:.4f}
 safe_z = travel_z - 0.02
 
-for index, stroke in enumerate(strokes, 1):
-    label = "SVG-Strich %d/%d" % (index, len(strokes))
+for index, stroke in enumerate(strokes, {start_stroke}):
+    label = "SVG-Strich %d/%d" % (index, {total_strokes})
     print(label)
     first = stroke[0]
     last = stroke[-1]
-    if index > 1:
+    if index > {start_stroke}:
         move_line(first + (travel_z, rotation), label + " - Anfahrt", True, safe_z, 0.08, False)
     if write_z is not None:
         move_line(first + (write_z, rotation), label + " - Stift absenken", xy_tolerance=0.08, verbose=False)
     height = travel_z if write_z is None else write_z
 {traverse}    if write_z is not None:
-        move_line(last + (travel_z, {lift_r}), label + " - Stift anheben",
+        move_line({lift_target}, label + " - Stift anheben",
                   minimum_z=safe_z, xy_tolerance=0.08, verbose=False)
 """
-    return m1_program(strokes[0][0], travel_z, write_z, rotation, orientation,
+    return m1_program(remaining_strokes[0][0], travel_z, write_z, rotation, orientation,
                       "SVG (CP)" if cp else ("SVG (MOVL)" if setup else SVG_MODE), 0.08, contour,
                       require_travel_height=True, setup=setup, velocity_ratio=1 if cp else buffered_speed or point_speed,
                       acceleration_ratio=1 if cp else acceleration)
 
 
 def buffered_setup(cp, speed, acceleration):
-    return f"continuous = {cp!r}\nfeed = {speed!r}\naccel = {acceleration!r}\n" + """from ctypes import byref, c_uint64
+    settings_code = (f"continuous = {cp!r}\nfeed = {speed!r}\naccel = {acceleration!r}\n"
+                     f"cp_xy_limit = {CP_ENDPOINT_XY_MM}\ncp_stability = {CP_ENDPOINT_STABILITY_MM}\n")
+    return settings_code + """from ctypes import byref, c_uint64
+
+from math import hypot
 
 # Call the native queue API to handle failures without indefinite wrapper retries.
 max_pending = 8
@@ -643,15 +656,38 @@ def move_buffered(points, height, label):
     # settling interval and require three consecutive endpoint samples.
     deadline = time.monotonic() + 2
     confirmed = 0
+    stable_from = None
+    x, y = points[-1]
     while time.monotonic() < deadline:
-        target = points[-1] + (height, pose[3] if continuous else rotation)
-        confirmed = confirmed + 1 if at_target(pose, target, (0.08, 0.08, 0.05, 0.2)) else 0
+        target = (x, y, height, pose[3] if continuous else rotation)
+        if continuous:
+            dx, dy = pose[0] - x, pose[1] - y
+            accepted = hypot(dx, dy) <= cp_xy_limit and abs(pose[2] - height) <= 0.05
+            if not accepted:
+                stable_from = None
+                confirmed = 0
+            elif stable_from is None or hypot(pose[0] - stable_from[0], pose[1] - stable_from[1]) > cp_stability:
+                stable_from = pose
+                confirmed = 1
+            else:
+                confirmed += 1
+        else:
+            accepted = at_target(pose, target, (0.08, 0.08, 0.05, 0.2))
+            confirmed = confirmed + 1 if accepted else 0
         if confirmed >= 3:
-            return
+            if continuous and max(abs(dx), abs(dy)) > 0.08:
+                print(label + ": CP-Endpunkt akzeptiert (XY-Abstand %.4f mm, Grenze %.2f mm)."
+                      % (hypot(dx, dy), cp_xy_limit))
+            return pose
         time.sleep(0.04)
         pose = drawing_pose(height, label)
-    raise RuntimeError(label + ": Strichende nicht erreicht. Soll XYZR=(%.4f, %.4f, %.4f, %.4f), "
-                       "Ist XYZR=(%.4f, %.4f, %.4f, %.4f)." % (target + tuple(pose[:4])))
+    target = (x, y, height, pose[3] if continuous else rotation)
+    message = (label + ": Strichende nicht erreicht. Soll XYZR=(%.4f, %.4f, %.4f, %.4f), "
+               "Ist XYZR=(%.4f, %.4f, %.4f, %.4f)." % (target + tuple(pose[:4])))
+    if continuous:
+        message += " XY-Abstand %.4f mm, Grenze %.2f mm. Endpunkt muss stabil sein." % (
+            hypot(pose[0] - x, pose[1] - y), cp_xy_limit)
+    raise RuntimeError(message)
 
 
 """
@@ -664,7 +700,7 @@ def m1_program(first, travel_z, write_z, rotation, orientation, shape, contour_t
     mode = "Trockenlauf" if write_z is None else "Zeichnen"
     cp_configuration = ('checked(api.SetCPParams(byref(settings), 0, byref(c_uint64())), "CP-Parameter")\n'
                         if shape == "SVG (CP)" else "")
-    program = f"""# Dobot Zeichenprogramm v2.0 / Klassischer Dobot M1 / M1Studio - {mode}: {shape}
+    program = f"""# Dobot Zeichenprogramm v{VERSION} / Klassischer Dobot M1 / M1Studio - {mode}: {shape}
 # Hardware-Not-Halt pruefen. Arbeitsbereich und Anfahrt muessen frei sein.
 # Zeichenlauf erst nach erfolgreichem Trockenlauf und gepruefter Schreibhoehe.
 import time
@@ -850,6 +886,7 @@ class CalibrationApp:
         self.orientation = tk.StringVar()
         self.travel_z, self.write_z, self.rotation = (tk.StringVar() for _ in range(3))
         self.mode = tk.StringVar(value="Trockenlauf")
+        self.svg_start_stroke = tk.StringVar(value="1")
         self.ip = tk.StringVar(value="192.168.0.39")
         self.remote_port = tk.StringVar(value="12345")
         self.local_port = tk.StringVar(value="0")
@@ -865,7 +902,7 @@ class CalibrationApp:
         self.redraw_pending = False
 
         self.init_editor()
-        root.title("Dobot M1 · Zeichenprogramm 2.0")
+        root.title("Dobot M1 · Zeichenprogramm 2.1")
         root.geometry("1090x730")
         root.minsize(910, 630)
         root.configure(background="#eef3f8")
@@ -904,7 +941,7 @@ class CalibrationApp:
             for variable in variables:
                 variable.trace_add("write", self.schedule_preview)
         for variable in (self.order, self.travel_z, self.write_z, self.rotation, self.orientation,
-                         self.mode, self.shape, *self.center, self.size, self.angle,
+                         self.mode, self.svg_start_stroke, self.shape, *self.center, self.size, self.angle,
                          self.svg_margin, self.svg_scale, self.svg_rotation, self.svg_travel,
                          self.svg_right, self.svg_down, self.svg_motion, self.svg_speed):
             variable.trace_add("write", self.schedule_preview)
@@ -1029,8 +1066,6 @@ class CalibrationApp:
         self.preview.bind("<Button-1>", self.plot_press)
         self.preview.bind("<B1-Motion>", self.plot_drag)
         self.preview.bind("<ButtonRelease-1>", self.end_plot_drag)
-        self.show_shape_controls()
-
         ttk.Label(right, textvariable=self.details, wraplength=850, justify="left").pack(anchor="w", pady=(5, 0))
         ttk.Label(right, textvariable=self.path_details, wraplength=850, justify="left").pack(anchor="w", pady=(3, 0))
 
@@ -1038,12 +1073,16 @@ class CalibrationApp:
         mode.pack(fill="x", pady=(5, 3))
         for label in ("Trockenlauf", "Zeichnen"):
             ttk.Radiobutton(mode, text=label, value=label, variable=self.mode).pack(side="left", padx=(0, 10))
+        self.resume_controls = ttk.Frame(mode)
+        ttk.Label(self.resume_controls, text="SVG-Export ab Strich").pack(side="left", padx=(12, 4))
+        ttk.Entry(self.resume_controls, textvariable=self.svg_start_stroke, width=5).pack(side="left")
         actions = ttk.Frame(right)
         actions.pack(fill="x")
         for text, command in (("M1Studio-Script speichern", self.export_script), ("Script kopieren", self.copy_script)):
             button = ttk.Button(actions, text=text, command=command, style="Primary.TButton")
             button.pack(side="left", padx=(0, 7))
             self.export_buttons.append(button)
+        self.show_shape_controls()
 
     def show_shape_controls(self, *_args):
         self.drag_endpoint = None
@@ -1052,7 +1091,9 @@ class CalibrationApp:
         for group in (self.line_controls, self.shape_controls, self.svg_controls):
             group.grid_remove()
         self.preview.configure(cursor="arrow" if shape == SVG_MODE else "crosshair")
+        self.resume_controls.pack_forget()
         if shape == SVG_MODE:
+            self.resume_controls.pack(side="left")
             self.svg_controls.grid()
             self.shape_hint.configure(text="Motiv im Blatt ziehen oder Verschiebung in Millimetern eingeben.")
             return
@@ -1103,6 +1144,7 @@ class CalibrationApp:
         self.svg_name.set(Path(path).name)
         self.fit_object(True)
         self.mode.set("Trockenlauf")
+        self.svg_start_stroke.set("1")
         self.shape.set(SVG_MODE)
         self.last_transform = self.transform()
         self.schedule_preview()
@@ -1175,6 +1217,15 @@ class CalibrationApp:
             raise ValueError(self.motion_units.get())
         return None if self.svg_motion.get() == SVG_POINTWISE else speed
 
+    def selected_start_stroke(self, strokes):
+        try:
+            index = int(self.svg_start_stroke.get())
+        except ValueError:
+            index = 0
+        if not 1 <= index <= len(strokes):
+            raise ValueError(f"Startstrich als ganze Zahl von 1 bis {len(strokes)} eingeben.")
+        return index
+
     def update_preview(self):
         self.redraw_pending = False
         corners = self.corner_points()
@@ -1225,14 +1276,18 @@ class CalibrationApp:
         state = "disabled"
         self.path_details.set("")
         if not geometry_error:
+            start_stroke = 1
             try:
                 travel, writing, rotation = self.motion_settings()
                 if svg:
                     self.selected_buffered_speed()
+                    start_stroke = self.selected_start_stroke(svg.strokes)
             except ValueError as error:
                 self.path_details.set(str(error))
             else:
-                x, y = svg.strokes[0][0] if svg else path[0]
+                x, y = svg.strokes[start_stroke - 1][0] if svg else path[0]
+                if start_stroke > 1:
+                    self.details.set(self.details.get() + f" · Export ab Strich {start_stroke}")
                 heights = f"Fahr-Z {travel:.4f}"
                 if writing is not None:
                     heights += f"   Schreib-Z {writing:.4f}"
@@ -1896,7 +1951,9 @@ class CalibrationApp:
             svg = self.selected_svg(corners)
             travel, writing, rotation = self.motion_settings()
             return m1_svg_script(svg.strokes, travel, writing, rotation, ORIENTATIONS[self.orientation.get()],
-                                 self.selected_buffered_speed(), number(self.acc.get()), self.svg_motion.get() == SVG_CP, number(self.svg_speed.get()))
+                                 self.selected_buffered_speed(), number(self.acc.get()),
+                                 self.svg_motion.get() == SVG_CP, number(self.svg_speed.get()),
+                                 self.selected_start_stroke(svg.strokes))
         polygon, _ = outline(corners, self.order.get())
         path = self.selected_path()
         validate_path(path, polygon)
@@ -1910,7 +1967,7 @@ class CalibrationApp:
 
     def save_project(self):
         target = filedialog.asksaveasfilename(title="Zeichenprojekt speichern", defaultextension=".json",
-                    initialfile="Dobot_M1_Projekt_v2_0.json",filetypes=[("Zeichenprojekt","*.json")])
+                    initialfile=f"Dobot_M1_Projekt_{VERSION_SUFFIX}.json",filetypes=[("Zeichenprojekt","*.json")])
         if not target:
             return
         drawing = self.svg_drawing
@@ -1929,7 +1986,7 @@ class CalibrationApp:
             if Path(source).stat().st_size>8_000_000:
                 raise ValueError("Projekt ist zu groß.")
             project = json.loads(Path(source).read_text(encoding="utf-8-sig"))
-            if project["application"]!="Dobot M1 Zeichenprogramm" or project["version"]!=VERSION:
+            if project["application"]!="Dobot M1 Zeichenprogramm" or project["version"] not in ("2.0", VERSION):
                 raise ValueError("Unbekanntes Projektformat.")
             state, view = project["settings"], project["view"]
             variables = self.project_variables()
@@ -1983,6 +2040,7 @@ class CalibrationApp:
         self.sim_geometry = None
         self.sim_running = False
         self.mode.set("Trockenlauf")
+        self.svg_start_stroke.set("1")
         self.schedule_preview()
         self.status.set("Projekt geöffnet · "+Path(source).name)
 
@@ -2010,7 +2068,7 @@ class CalibrationApp:
         profile = self.profile_data()
         path = filedialog.asksaveasfilename(
             title="Blattprofil speichern", defaultextension=".json",
-            initialfile="Dobot_M1_Blattprofil_v2_0.json", filetypes=[("JSON-Profil", "*.json")],
+            initialfile=f"Dobot_M1_Blattprofil_{VERSION_SUFFIX}.json", filetypes=[("JSON-Profil", "*.json")],
         )
         if path:
             self.write(path, json.dumps(profile, ensure_ascii=False, indent=2) + "\n")
@@ -2087,6 +2145,7 @@ class CalibrationApp:
         self.orientation.set(orientation)
         self.order.set(order)
         self.mode.set("Trockenlauf")
+        self.svg_start_stroke.set("1")
         self.selected_endpoint = 0
         self.drag_endpoint = None
 
@@ -2102,7 +2161,9 @@ class CalibrationApp:
             suffix = "_CP"
         if self.shape.get() == SVG_MODE and self.svg_motion.get() == SVG_POINTWISE:
             suffix = "_MOVL_Punktweise"
-        name = f"Dobot_M1_{self.shape.get()}_{mode}{suffix}_v2_0.script"
+        if self.shape.get() == SVG_MODE and int(self.svg_start_stroke.get()) > 1:
+            suffix += f"_ab{int(self.svg_start_stroke.get())}"
+        name = f"Dobot_M1_{self.shape.get()}_{mode}{suffix}_{VERSION_SUFFIX}.script"
         path = filedialog.asksaveasfilename(
             title="M1Studio-Script speichern", defaultextension=".script",
             initialfile=name, filetypes=[("M1Studio-Script", "*.script")],
