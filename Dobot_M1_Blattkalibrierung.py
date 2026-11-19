@@ -1,6 +1,6 @@
-"""Zeichenprogramm 2.3 für den klassischen Dobot M1. Python 3.8+ mit Tkinter.
+"""Zeichenprogramm 2.4 für den klassischen Dobot M1. Python 3.8+ mit Tkinter.
 
-Windows: Dobot_M1_Blattkalibrierung_v2_3.py
+Windows: Dobot_M1_Blattkalibrierung_v2_4.py
 
 Erster Trockenlauf:
 1. Unter Einrichtung das Blattprofil laden. Armorientierung, Referenz und
@@ -55,7 +55,7 @@ MIN_HEIGHT_DIFFERENCE = 0.2
 SHAPES = ("Linie", "Kreis", "Quadrat", "Dreieck")
 CIRCLE_MAX_DEVIATION_MM = 0.03
 SVG_MODE = "SVG"
-VERSION = "2.3"
+VERSION = "2.4"
 VERSION_SUFFIX = "v" + VERSION.replace(".", "_")
 CP_ENDPOINT_XY_MM = 0.12
 CP_ENDPOINT_STABILITY_MM = 0.02
@@ -555,6 +555,7 @@ safe_z = travel_z - 0.02
 
 for index, stroke in enumerate(strokes, {start_stroke}):
     label = "SVG-Strich %d/%d" % (index, {total_strokes})
+    phase = label
     print(label)
     first = stroke[0]
     last = stroke[-1]
@@ -566,6 +567,8 @@ for index, stroke in enumerate(strokes, {start_stroke}):
 {traverse}    if write_z is not None:
         move_line({lift_target}, label + " - Stift anheben",
                   minimum_z=safe_z, xy_tolerance=0.08, verbose=False)
+    last_completed_stroke = index
+    print(label + " vollstaendig abgeschlossen")
 """
     return m1_program(remaining_strokes[0][0], travel_z, write_z, rotation, orientation,
                       "SVG (CP)" if cp else ("SVG (MOVL)" if setup else SVG_MODE), 0.08, contour,
@@ -622,7 +625,9 @@ def queue_check(result, label):
 
 def motion_index():
     index = c_uint64()
-    queue_check(api.GetQueuedCmdCurrentIndex(byref(index)), "Befehlsqueue lesen")
+    global last_queued_index
+    read_checked(api.GetQueuedCmdCurrentIndex, (byref(index),), "Befehlsqueue lesen")
+    last_queued_index = index.value
     return index.value
 
 
@@ -664,6 +669,9 @@ def wait_for_queue(last, backlog, height, label):
 
 
 def move_buffered(points, height, label):
+    global phase
+    phase = label + " - Zeichnen"
+    report(phase)
     drawing_pose(height, label)
     last = motion_index()
     completed = last
@@ -770,6 +778,94 @@ def finish_cp_endpoint(target, height, label):
 """
 
 
+def script_runtime():
+    """Helpers embedded in M1Studio scripts (compatible with Python 3.5)."""
+    return r'''
+import builtins
+import os
+import tempfile
+import traceback
+from datetime import datetime
+
+log_file = None
+log_path = None
+last_pose = None
+last_target = None
+last_queued_index = None
+phase = "Vorbereitung"
+last_completed_stroke = 0
+job_started = False
+
+
+def report(*items):
+    global log_file
+    message = " ".join(str(item) for item in items)
+    builtins.print(message)
+    if log_file is not None:
+        try:
+            log_file.write(datetime.now().isoformat() + " " + message + "\n")
+            log_file.flush()
+        except (OSError, ValueError) as error:
+            builtins.print("Protokolldatei nicht mehr beschreibbar: " + str(error))
+            try:
+                log_file.close()
+            except OSError:
+                pass
+            log_file = None
+
+
+try:
+    directory = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(),
+                             "Dobot_M1", "Protokolle")
+    os.makedirs(directory, exist_ok=True)
+    log_path = os.path.join(directory, "M1_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                            + "_" + str(os.getpid()) + ".log")
+    log_file = open(log_path, "x", encoding="utf-8")
+except OSError as error:
+    report("Protokolldatei konnte nicht erstellt werden: " + str(error))
+if log_file is not None:
+    report("Protokoll: " + log_path)
+
+
+def read_checked(function, arguments, operation):
+    # Only repeat read requests. A lost write acknowledgement may refer
+    # to an already queued movement and must not be resent automatically.
+    for attempt in range(3):
+        code = function(*arguments)
+        if code == 0:
+            if attempt:
+                report(operation + ": Antwort nach Wiederholung erhalten.")
+            return
+        if attempt < 2:
+            report(operation + ": Lesefehler %s, Wiederholung %d/2." % (code, attempt + 1))
+            time.sleep(0.1)
+    raise RuntimeError(operation + ": Keine Antwort nach 3 Leseversuchen, DLL-Fehlercode %s." % code)
+
+
+def report_alarms():
+    function = getattr(api, "GetAlarmsState", None)
+    if not callable(function):
+        report("Alarmdiagnose in dieser DLL nicht verfuegbar.")
+        return
+    try:
+        from ctypes import c_ubyte, c_uint32
+        state = (c_ubyte * 32)()
+        length = c_uint32()
+        code = function(state, byref(length), len(state))
+        if code != 0:
+            report("Alarmdiagnose: DLL-Fehlercode %s." % code)
+            return
+        if length.value > len(state):
+            report("Alarmdiagnose: Unerwartete Laenge %s." % length.value)
+            return
+        ids = [i * 8 + bit for i in range(length.value)
+               for bit in range(8) if state[i] & (1 << bit)]
+        report("Controller-Alarme (IDs): " + repr(ids))
+    except Exception as error:
+        report("Alarmdiagnose fehlgeschlagen: " + str(error))
+'''
+
+
 def m1_program(first, travel_z, write_z, rotation, orientation, shape, contour_tolerance, contour,
                require_travel_height=False, setup="", velocity_ratio=1, acceleration_ratio=1):
     start = ", ".join(f"{value:.4f}" for value in (*first, travel_z, rotation))
@@ -783,6 +879,8 @@ def m1_program(first, travel_z, write_z, rotation, orientation, shape, contour_t
 import time
 import struct
 from ctypes import byref, c_uint64, sizeof, string_at
+{script_runtime()}
+report("Dobot M1 Zeichenauftrag v{VERSION}")
 
 start = ({start})
 orientation = {orientation}
@@ -805,11 +903,13 @@ def angle_distance(a, b):
 
 
 def read_pose():
+    global last_pose
     data = dType.Pose()
     if sizeof(data) != 32:
         raise RuntimeError("Unerwartetes Pose-Format. Klassische M1-DLL pruefen.")
-    checked(api.GetPose(byref(data)), "GetPose")
+    read_checked(api.GetPose, (byref(data),), "GetPose")
     pose = struct.unpack("<8f", string_at(byref(data), 32))
+    last_pose = pose
     if not all(abs(value) < 5000 for value in pose):
         raise RuntimeError("Keine plausible Pose. Zustand in M1Studio pruefen.")
     if abs(pose[4]) >= 85 or abs(pose[5]) >= 135 or not 10 <= pose[6] <= 235:
@@ -824,19 +924,24 @@ def at_target(pose, target, window):
 
 
 def move_line(target, label, skip_if_close=False, minimum_z=None, xy_tolerance=0.2, verbose=True):
+    global phase, last_target, last_queued_index
+    phase, last_target = label, target
     pose = read_pose()
     limits = (xy_tolerance, xy_tolerance, tolerance[2], tolerance[3])
     if (skip_if_close and at_target(pose, target, limits)
             and (minimum_z is None or pose[2] >= minimum_z)):
         return
-    # Auch bei sehr kurzen Linien muss sich die Pose erkennbar dem Ziel naehern.
-    window = tuple(min(limits[i], max(0.004, abs(pose[i] - target[i]) / 2))
-                   if abs(pose[i] - target[i]) > 0.004 else limits[i]
-                   for i in range(4))
-    if verbose:
-        print(label)
+    # Keep the documented application tolerance for short residual moves.
+    # Queue completion and three actual pose samples still confirm the target.
+    report(label + ": Soll XYZR=(%.4f, %.4f, %.4f, %.4f)." % target)
     ptp.x, ptp.y, ptp.z, ptp.rHead = target
-    checked(api.SetPTPCmd(byref(ptp), 1, byref(c_uint64())), label)
+    index = c_uint64()
+    checked(api.SetPTPCmd(byref(ptp), 1, byref(index)), label)
+    previous_index = last_queued_index
+    if index.value == 0 or (previous_index is not None and index.value <= previous_index):
+        raise RuntimeError(label + ": Ungueltiger Bewegungsindex.")
+    observed_index = previous_index
+    last_queued_index = index.value
     confirmed = 0
     deadline = time.monotonic() + 60
     previous_pose = pose
@@ -847,7 +952,12 @@ def move_line(target, label, skip_if_close=False, minimum_z=None, xy_tolerance=0
         if not at_target(pose, previous_pose, (0.03, 0.03, 0.03, 0.1)):
             previous_pose = pose
             deadline = time.monotonic() + 60
-        if at_target(pose, target, window) and (minimum_z is None or pose[2] >= minimum_z):
+        current_index = c_uint64()
+        read_checked(api.GetQueuedCmdCurrentIndex, (byref(current_index),), label + " - Queue lesen")
+        if observed_index is not None and current_index.value < observed_index:
+            raise RuntimeError(label + ": Befehlsqueue wurde zurueckgesetzt.")
+        observed_index = current_index.value
+        if current_index.value >= index.value and at_target(pose, target, limits) and (minimum_z is None or pose[2] >= minimum_z):
             confirmed += 1
             if confirmed == 3:
                 return
@@ -857,7 +967,8 @@ def move_line(target, label, skip_if_close=False, minimum_z=None, xy_tolerance=0
                        "Ist XYZR=(%.4f, %.4f, %.4f, %.4f)." % (target + tuple(pose[:4])))
 
 
-{setup}# Resolve all symbols and validate structure members before the first motion.
+"""
+    preflight = f"""{setup}# Resolve all symbols and validate structure members before the first motion.
 for name in ("GetPose", "SetArmOrientation", "SetPTPCommonParams", "SetPTPCmd",
              "GetQueuedCmdCurrentIndex", "SetQueuedCmdForceStopExec", "SetQueuedCmdClear"):
     if not callable(getattr(api, name, None)):
@@ -877,7 +988,8 @@ current = resting_pose
 # Hoeheren Ausgangspunkt beibehalten. Absenken erfolgt erst direkt am Start.
 approach_z = max(current[2], start[2])
 """
-    motion = f"""{cp_configuration}checked(api.SetArmOrientation(orientation, 1, byref(c_uint64())), "Armorientierung")
+    motion = f"""job_started = True
+{cp_configuration}checked(api.SetArmOrientation(orientation, 1, byref(c_uint64())), "Armorientierung")
 parameter_index = c_uint64()
 checked(api.SetPTPCommonParams(byref(common), 1, byref(parameter_index)), "MOVL-Parameter")
 if not parameter_index.value:
@@ -885,7 +997,7 @@ if not parameter_index.value:
 deadline = time.monotonic() + 8
 while True:
     current_index = c_uint64()
-    checked(api.GetQueuedCmdCurrentIndex(byref(current_index)), "Parameterfreigabe lesen")
+    read_checked(api.GetQueuedCmdCurrentIndex, (byref(current_index),), "Parameterfreigabe lesen")
     if current_index.value == parameter_index.value:
         break
     if current_index.value > parameter_index.value or time.monotonic() >= deadline:
@@ -900,13 +1012,34 @@ move_line(start, "Fahrhoehe am Start einstellen", True, {min_z}xy_tolerance={con
 """
 
 
-    return program + "try:\n" + indent(motion, "    ") + """except BaseException:
-    stop = api.SetQueuedCmdForceStopExec()
-    clear = api.SetQueuedCmdClear()
-    if stop != 0 or clear != 0:
-        print("Queue-Stopp/Leeren nicht bestaetigt (Fehler %s/%s)." % (stop, clear))
+    # Existing script messages also go to the flushed diagnostic log.
+    preflight = preflight.replace("print(", "report(")
+    motion = motion.replace("print(", "report(")
+    return program + "try:\n" + indent(preflight + motion, "    ") + """except BaseException as error:
+    report("AUFTRAG ABGEBROCHEN: " + type(error).__name__ + ": " + str(error))
+    report("Phase: " + phase)
+    report("Letzter vollstaendiger SVG-Strich in diesem Lauf: " + str(last_completed_stroke))
+    report("Letzte Istpose: " + repr(last_pose))
+    report("Letztes MOVL-Ziel: " + repr(last_target))
+    report("Letzter bekannter Queue-Index: " + repr(last_queued_index))
+    report(traceback.format_exc())
+    if job_started:
+        for name in ("SetQueuedCmdForceStopExec", "SetQueuedCmdClear"):
+            try:
+                result = getattr(api, name)()
+                report(name + ": DLL-Code " + str(result))
+            except Exception as stop_error:
+                report(name + ": " + str(stop_error))
+        report_alarms()
     raise
+finally:
+    if log_file is not None:
+        try:
+            log_file.close()
+        except OSError as close_error:
+            builtins.print("Protokoll konnte nicht geschlossen werden: " + str(close_error))
 """
+
 
 
 def decode_pose(packet):
@@ -980,7 +1113,7 @@ class CalibrationApp:
         self.redraw_pending = False
 
         self.init_editor()
-        root.title("Dobot M1 · Zeichenprogramm 2.3")
+        root.title("Dobot M1 · Zeichenprogramm 2.4")
         root.geometry("1090x730")
         root.minsize(910, 630)
         root.configure(background="#eef3f8")
@@ -1635,10 +1768,19 @@ class CalibrationApp:
                   wraplength=310).grid(row=4, column=0, columnspan=2, sticky="w")
         self.show_speed_controls()
         self.acc.trace_add("write", self.schedule_preview)
+        ttk.Button(parent, text="Auftragsprotokolle öffnen", command=self.open_job_logs).pack(anchor="w", pady=(10, 0))
         ttk.Label(parent, text="Live-Abstand [s] · 0,25 bis 5").pack(anchor="w", pady=(10,0))
         ttk.Entry(parent, textvariable=self.interval, width=8).pack(anchor="w")
         ttk.Label(parent, text="PC-Port 0 wählt einen freien lokalen UDP-Port. Bei Konflikten mit M1Studio die Liveabfrage ausschalten.",
                   wraplength=320).pack(anchor="w")
+
+    def open_job_logs(self):
+        folder = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "Dobot_M1" / "Protokolle"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(folder))
+        except OSError as error:
+            messagebox.showerror("Protokolle öffnen", str(error))
 
     def build_toolbar(self, parent):
         bar = ttk.Frame(parent)
@@ -2087,7 +2229,7 @@ class CalibrationApp:
             if Path(source).stat().st_size>8_000_000:
                 raise ValueError("Projekt ist zu groß.")
             project = json.loads(Path(source).read_text(encoding="utf-8-sig"))
-            if project["application"]!="Dobot M1 Zeichenprogramm" or project["version"] not in ("2.0", "2.1", "2.2", VERSION):
+            if project["application"]!="Dobot M1 Zeichenprogramm" or project["version"] not in ("2.0", "2.1", "2.2", "2.3", VERSION):
                 raise ValueError("Unbekanntes Projektformat.")
             state, view = project["settings"], project["view"]
             variables = self.project_variables()
@@ -2124,7 +2266,7 @@ class CalibrationApp:
                 if not strokes:
                     raise ValueError("Leere Zeichnung.")
                 drawing = SvgDrawing(box,tuple(strokes))
-            if project["version"] != VERSION and drawing is not None:
+            if project["version"] in ("2.0", "2.1", "2.2") and drawing is not None:
                 # Preserve physical geometry of all pre-2.3 placements.
                 old_corners = {key: tuple(number(value) for value in project["profile"]["corners"][key][:2])
                                for key in "ABCD"}
