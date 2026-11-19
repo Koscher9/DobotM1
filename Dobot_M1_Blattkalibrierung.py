@@ -1,6 +1,6 @@
-"""Zeichenprogramm 2.2 für den klassischen Dobot M1. Python 3.8+ mit Tkinter.
+"""Zeichenprogramm 2.3 für den klassischen Dobot M1. Python 3.8+ mit Tkinter.
 
-Windows: Dobot_M1_Blattkalibrierung_v2_2.py
+Windows: Dobot_M1_Blattkalibrierung_v2_3.py
 
 Erster Trockenlauf:
 1. Unter Einrichtung das Blattprofil laden. Armorientierung, Referenz und
@@ -55,7 +55,7 @@ MIN_HEIGHT_DIFFERENCE = 0.2
 SHAPES = ("Linie", "Kreis", "Quadrat", "Dreieck")
 CIRCLE_MAX_DEVIATION_MM = 0.03
 SVG_MODE = "SVG"
-VERSION = "2.2"
+VERSION = "2.3"
 VERSION_SUFFIX = "v" + VERSION.replace(".", "_")
 CP_ENDPOINT_XY_MM = 0.12
 CP_ENDPOINT_STABILITY_MM = 0.02
@@ -85,8 +85,13 @@ class SvgPlacement:
     u: tuple
     v: tuple
     limits: tuple
+    sheet_u: tuple
+    sheet_v: tuple
 
     def sheet_delta(self, dx, dy):
+        return self.sheet_u[0] * dx + self.sheet_u[1] * dy, self.sheet_v[0] * dx + self.sheet_v[1] * dy
+
+    def object_delta(self, dx, dy):
         return self.u[0] * dx + self.u[1] * dy, self.v[0] * dx + self.v[1] * dy
 
 
@@ -337,59 +342,89 @@ def sheet_axes(frame):
     return center, (ux, uy), (vx, vy)
 
 
-def place_svg(drawing, corners, margin, percentage, rotation, offset=(0.0, 0.0), preview=False):
-    if margin < 0 or not 0 < percentage <= 1000:
-        raise ValueError("SVG-Rand ab 0 mm und Größe über 0 bis 1000 % eingeben.")
-    a, b, d, c = (corners[key] for key in "ABDC")
-    frame = (a, b, d, c)
-    center, (ux, uy), (vx, vy) = sheet_axes(frame)
-    direction = 1 if cross(a, b, d) > 0 else -1
-    left, top, width, height = drawing.view_box
-    cos, sin = ((1, 0), (0, 1), (-1, 0), (0, -1))[SVG_ROTATIONS.index(rotation)]
-    if sin:
-        half_width, half_height = height / 2, width / 2
-    else:
-        half_width, half_height = width / 2, height / 2
-    if min(half_width, half_height) <= 0:
-        raise ValueError("SVG-viewBox ist zu klein.")
+def svg_percentage(value):
+    try:
+        result = float(str(value).strip().replace(",", "."))
+    except ValueError:
+        raise ValueError("Eine positive SVG-Größe in Prozent eingeben.") from None
+    if not math.isfinite(result) or result <= 0:
+        raise ValueError("Eine positive SVG-Größe in Prozent eingeben.")
+    return result
 
-    # An jeder Blattkante muss die gesamte zentrierte SVG-Fläche den Rand einhalten.
-    edges_in_sheet = []
+
+def svg_degrees(value):
+    try:
+        text = str(value).strip()
+        if text.endswith("°"):
+            text = text[:-1]
+        angle = float(text.strip().replace(",", "."))
+    except ValueError:
+        raise ValueError("Drehwinkel in Grad eingeben, z. B. 32,5.") from None
+    if not math.isfinite(angle):
+        raise ValueError("Einen endlichen Drehwinkel eingeben.")
+    return angle % 360
+
+
+def svg_frame(drawing, corners, margin, rotation, inset=0.0):
+    if not math.isfinite(margin) or margin < 0:
+        raise ValueError("SVG-Rand ab 0 mm eingeben.")
+    frame = tuple(corners[key] for key in "ABDC")
+    center, sheet_u, sheet_v = sheet_axes(frame)
+    direction = 1 if cross(*frame[:3]) > 0 else -1
+    radians = math.radians(svg_degrees(rotation))
+    cosine, sine = math.cos(radians), math.sin(radians)
+    u = tuple(cosine * sheet_u[i] + sine * sheet_v[i] for i in (0, 1))
+    v = tuple(-sine * sheet_u[i] + cosine * sheet_v[i] for i in (0, 1))
+    width, height = drawing.view_box[2:]
+    sides = []
     for start, end in edges(frame):
         length = math.dist(start, end)
         nx = direction * (end[1] - start[1]) / length
         ny = -direction * (end[0] - start[0]) / length
-        available = direction * cross(start, end, center) / length - margin - 0.001
-        right, down = nx * ux + ny * uy, nx * vx + ny * vy
-        extent = half_width * abs(right) + half_height * abs(down)
-        edges_in_sheet.append((right, down, available, extent))
-    if any(available <= 0 for _, _, available, _ in edges_in_sheet):
-        raise ValueError("Der eingestellte SVG-Rand lässt keinen Platz für das Motiv.")
-    scale = min(available / extent for _, _, available, extent in edges_in_sheet if extent > 0)
-    if not math.isfinite(scale):
-        raise ValueError("SVG-viewBox ist zu klein.")
-    scale *= percentage / 100
-    limits = tuple((nx, ny, available - extent * scale) for nx, ny, available, extent in edges_in_sheet)
+        available = direction * cross(start, end, center) / length - margin - inset
+        right = nx * sheet_u[0] + ny * sheet_u[1]
+        down = nx * sheet_v[0] + ny * sheet_v[1]
+        extent = width / 2 * abs(nx * u[0] + ny * u[1]) + height / 2 * abs(nx * v[0] + ny * v[1])
+        sides.append((right, down, available, extent))
+    if min(side[2] for side in sides) <= 0:
+        raise ValueError("Der eingestellte Rand lässt keinen Platz für das Motiv.")
+    return center, sheet_u, sheet_v, u, v, sides
+
+
+def svg_fit_scale(drawing, corners, margin, rotation, inset=0.0):
+    sides = svg_frame(drawing, corners, margin, rotation, inset)[-1]
+    return min(available / extent for _, _, available, extent in sides if extent > 0)
+
+
+def place_svg(drawing, corners, margin, percentage, rotation, offset=(0.0, 0.0), preview=False):
+    percentage = svg_percentage(percentage)
+    center, sheet_u, sheet_v, u, v, sides = svg_frame(drawing, corners, margin, rotation)
+    # A fixed scale reference keeps physical dimensions unchanged while rotating.
+    scale = svg_fit_scale(drawing, corners, margin, 0) * percentage / 100
+    width, height = (size * scale for size in drawing.view_box[2:])
+    if not all(math.isfinite(size) and size > 0 for size in (width, height)):
+        raise ValueError("SVG-Größe kann nicht dargestellt werden.")
+    limits = tuple((nx, ny, available - extent * scale) for nx, ny, available, extent in sides)
     if not preview and not svg_offset_fits(offset, limits):
-        raise ValueError("Motiv überschreitet den eingestellten Blattrand. Position oder Größe korrigieren.")
-    center = (center[0] + offset[0] * ux + offset[1] * vx,
-              center[1] + offset[0] * uy + offset[1] * vy)
-    x_mid, y_mid = left + width / 2, top + height / 2
+        raise ValueError("Motiv überschreitet den Blattrand. Rand auf 0 setzen oder Außenbereich freigeben.")
+    center = tuple(center[i] + offset[0] * sheet_u[i] + offset[1] * sheet_v[i] for i in (0, 1))
+    left, top, source_width, source_height = drawing.view_box
+    x_mid, y_mid = left + source_width / 2, top + source_height / 2
 
     def mapped(x, y):
-        x, y = x - x_mid, y - y_mid
-        u, v = scale * (cos * x - sin * y), scale * (sin * x + cos * y)
-        return xy((center[0] + u * ux + v * vx, center[1] + u * uy + v * vy))
+        x, y = (x - x_mid) * scale, (y - y_mid) * scale
+        result = tuple(center[i] + x * u[i] + y * v[i] for i in (0, 1))
+        if not all(math.isfinite(value) and abs(value) < 1e9 for value in result):
+            raise ValueError("Motivkoordinaten sind für die Vorschau zu groß.")
+        return tuple(round(value, 4) for value in result)
 
     strokes = []
     for index, stroke in enumerate(drawing.strokes, 1):
         points = tuple(mapped(*point) for point in stroke)
         if any(start == end for start, end in zip(points, points[1:])):
-            raise ValueError(f"SVG-Strich {index} hat ein Segment unter der Koordinatenauflösung. Motiv größer einstellen oder SVG vereinfachen.")
-        # A convex frame contains every segment when its enclosing rectangle fits.
+            raise ValueError(f"SVG-Strich {index} hat ein Segment unter der Koordinatenauflösung. Motiv größer einstellen.")
         strokes.append(points)
-    return SvgPlacement(tuple(strokes), 2 * half_width * scale, 2 * half_height * scale,
-                        center, (ux, uy), (vx, vy), limits)
+    return SvgPlacement(tuple(strokes), width, height, center, u, v, limits, sheet_u, sheet_v)
 
 
 @dataclass(frozen=True)
@@ -911,7 +946,8 @@ class CalibrationApp:
         self.shape = tk.StringVar(value="Linie")
         self.svg_drawing = None
         self.svg_name = tk.StringVar(value="Keine SVG geöffnet")
-        self.svg_margin = tk.StringVar(value="5")
+        self.svg_margin = tk.StringVar(value="0")
+        self.svg_outside = tk.BooleanVar(value=False)
         self.svg_scale = tk.StringVar(value="100")
         self.svg_rotation = tk.StringVar(value=SVG_ROTATIONS[0])
         self.svg_travel = tk.BooleanVar(value=False)
@@ -944,7 +980,7 @@ class CalibrationApp:
         self.redraw_pending = False
 
         self.init_editor()
-        root.title("Dobot M1 · Zeichenprogramm 2.2")
+        root.title("Dobot M1 · Zeichenprogramm 2.3")
         root.geometry("1090x730")
         root.minsize(910, 630)
         root.configure(background="#eef3f8")
@@ -985,7 +1021,7 @@ class CalibrationApp:
         for variable in (self.order, self.travel_z, self.write_z, self.rotation, self.orientation,
                          self.mode, self.svg_start_stroke, self.shape, *self.center, self.size, self.angle,
                          self.svg_margin, self.svg_scale, self.svg_rotation, self.svg_travel,
-                         self.svg_right, self.svg_down, self.svg_motion, self.svg_speed):
+                         self.svg_right, self.svg_down, self.svg_motion, self.svg_speed, self.svg_outside):
             variable.trace_add("write", self.schedule_preview)
         self.shape.trace_add("write", self.show_shape_controls)
         self.svg_motion.trace_add("write", self.show_speed_controls)
@@ -1093,15 +1129,17 @@ class CalibrationApp:
         for column, (label, variable) in enumerate((("Rand [mm]", self.svg_margin), ("Größe [%]", self.svg_scale))):
             ttk.Label(svg, text=label).grid(row=1, column=2 * column, padx=(0, 4), sticky="w")
             ttk.Entry(svg, textvariable=variable, width=6).grid(row=1, column=2 * column + 1, padx=(0, 10))
-        ttk.Label(svg, text="Drehung").grid(row=1, column=4, padx=(0, 4))
-        ttk.Combobox(svg, textvariable=self.svg_rotation, values=SVG_ROTATIONS, width=6,
-                     state="readonly").grid(row=1, column=5)
+        ttk.Label(svg, text="Drehung [°]").grid(row=1, column=4, padx=(0, 4))
+        ttk.Combobox(svg, textvariable=self.svg_rotation, values=SVG_ROTATIONS, width=9,
+                     state="normal").grid(row=1, column=5)
         for column, (label, variable) in enumerate((("Rechts [mm]", self.svg_right), ("Runter [mm]", self.svg_down))):
             ttk.Label(svg, text=label).grid(row=2, column=2 * column, padx=(0, 4), sticky="w")
             ttk.Entry(svg, textvariable=variable, width=6).grid(row=2, column=2 * column + 1, padx=(0, 10))
         ttk.Button(svg, text="Zentrieren", command=self.center_svg).grid(row=2, column=4, columnspan=2, sticky="w")
 
         self.build_dimensions(svg)
+        ttk.Checkbutton(svg, text="Zeichnen außerhalb des Blatts erlauben", variable=self.svg_outside).grid(
+            row=6, column=0, columnspan=8, sticky="w")
         ttk.Checkbutton(svg, text="Fahrwege anzeigen", variable=self.svg_travel).grid(
             row=4, column=0, columnspan=6, sticky="w")
         self.preview = tk.Canvas(right, bg="#fff", height=100, highlightthickness=1,
@@ -1246,11 +1284,11 @@ class CalibrationApp:
     def selected_svg(self, corners, preview=False):
         if self.svg_drawing is None:
             raise ValueError("Eine SVG-Zeichnung öffnen.")
-        key = (id(self.svg_drawing), tuple(corners.items()), self.transform(), preview)
+        key = (id(self.svg_drawing), tuple(corners.items()), self.transform(), preview, self.svg_outside.get())
         if self.svg_cache_key != key:
             value = place_svg(self.svg_drawing, corners, number(self.svg_margin.get()),
-                              number(self.svg_scale.get()), self.svg_rotation.get(),
-                              (number(self.svg_right.get()), number(self.svg_down.get())), preview)
+                              svg_percentage(self.svg_scale.get()), self.svg_rotation.get(),
+                              (number(self.svg_right.get()), number(self.svg_down.get())), preview or self.svg_outside.get())
             self.svg_cache_key, self.svg_cache_value = key, value
         return self.svg_cache_value
 
@@ -1286,7 +1324,7 @@ class CalibrationApp:
             if shape == SVG_MODE:
                 self.polygon, order = outline(corners, ORDERS[0])
                 svg = self.selected_svg(corners, preview=True)
-                if not svg_offset_fits((number(self.svg_right.get()), number(self.svg_down.get())), svg.limits):
+                if not self.svg_outside.get() and not svg_offset_fits((number(self.svg_right.get()), number(self.svg_down.get())), svg.limits):
                     raise ValueError("Motiv außerhalb des Zeichenbereichs · Export gesperrt")
             else:
                 self.polygon, order = outline(corners, self.order.get())
@@ -1299,6 +1337,8 @@ class CalibrationApp:
                     raise ValueError("Die Kontur passt nicht in den Umriss. Mitte oder Größe ändern.") from None
         except ValueError as error:
             geometry_error = str(error)
+        self.outside_sheet = bool(svg and not svg_offset_fits(
+            (number(self.svg_right.get()), number(self.svg_down.get())), svg.limits))
         self.svg_placement = svg
         self.paths = svg.strokes if svg else ((path,) if path else ())
         self.invalid = bool(geometry_error)
@@ -1340,6 +1380,8 @@ class CalibrationApp:
                     f"Automatische Anfahrt   X {x:.4f}   Y {y:.4f}   R {rotation:.4f}\n{heights}"
                 )
                 state = "normal"
+        if self.outside_sheet and self.svg_outside.get():
+            self.details.set(self.details.get() + " · Außenbereich freigegeben")
         for button in self.export_buttons:
             button.configure(state=state)
 
@@ -1385,7 +1427,7 @@ class CalibrationApp:
         if self.shape.get() == SVG_MODE:
             if svg:
                 self.draw_svg(svg.strokes)
-                self.draw_handles(svg, geometry_error)
+                self.draw_handles(svg, geometry_error or self.outside_sheet)
             return
         if self.shape.get() != "Linie":
             self.draw_shape(path, color)
@@ -1468,7 +1510,7 @@ class CalibrationApp:
             placement = self.svg_placement
             if placement:
                 world = self.plot.to_world(event.x, event.y)
-                right, down = placement.sheet_delta(world[0] - placement.center[0], world[1] - placement.center[1])
+                right, down = placement.object_delta(world[0] - placement.center[0], world[1] - placement.center[1])
                 if abs(right) <= placement.width / 2 and abs(down) <= placement.height / 2:
                     self.svg_drag = (world, number(self.svg_right.get()), number(self.svg_down.get()))
             return
@@ -1663,10 +1705,20 @@ class CalibrationApp:
 
     def fit_object(self, reset):
         self.center_svg()
-        self.svg_scale.set("100")
         if reset:
             self.svg_rotation.set("0°")
-            self.svg_margin.set("5")
+            self.svg_margin.set("0")
+            self.svg_outside.set(False)
+        self.svg_scale.set("100")
+        if self.svg_drawing is not None:
+            try:
+                corners = self.corner_points()
+                margin = number(self.svg_margin.get())
+                fit = svg_fit_scale(self.svg_drawing, corners, margin, self.svg_rotation.get())
+                reference = svg_fit_scale(self.svg_drawing, corners, margin, 0)
+                self.svg_scale.set(f"{100 * fit / reference:.12g}")
+            except (ValueError, KeyError) as error:
+                self.status.set(str(error))
 
     def set_dimension(self, axis):
         try:
@@ -1674,7 +1726,7 @@ class CalibrationApp:
             value = number(self.dimensions[axis].get())
             if value <= 0:
                 raise ValueError("Positives Maß eingeben.")
-            self.svg_scale.set("%.8f" % (number(self.svg_scale.get()) * value / (p.width,p.height)[axis]))
+            self.svg_scale.set("%.8f" % (svg_percentage(self.svg_scale.get()) * value / (p.width,p.height)[axis]))
             self.preview.focus_set()
         except (ValueError, KeyError) as error:
             self.status.set(str(error))
@@ -1735,7 +1787,7 @@ class CalibrationApp:
             i = self.hit_handle(e)
             p = self.svg_placement
             x,y = self.plot.to_world(e.x,e.y)
-            u,v = p.sheet_delta(x-p.center[0],y-p.center[1])
+            u,v = p.object_delta(x-p.center[0],y-p.center[1])
             cursor = "fleur" if abs(u)<=p.width/2 and abs(v)<=p.height/2 else "arrow"
             if i is not None:
                 x,y = self.plot.to_screen(*self.handles(p)[i])
@@ -1765,9 +1817,9 @@ class CalibrationApp:
         vector = tuple(a-b for a,b in zip(corners[i],anchor))
         mouse = self.plot.to_world(e.x,e.y)
         ratio = sum((x-y)*d for x,y,d in zip(mouse,anchor,vector))/sum(d*d for d in vector)
-        ratio = max(0.1/number(initial[0]), min(1000/number(initial[0]),ratio))
+        ratio = max(1e-6, ratio)
         dx,dy = p.sheet_delta(*(d*(ratio-1)/2 for d in vector))
-        self.svg_scale.set(f"{number(initial[0])*ratio:.8f}")
+        self.svg_scale.set(f"{svg_percentage(initial[0])*ratio:.8f}")
         self.svg_right.set(f"{number(initial[1])+dx:.8f}")
         self.svg_down.set(f"{number(initial[2])+dy:.8f}")
 
@@ -1995,6 +2047,10 @@ class CalibrationApp:
         if shape == SVG_MODE:
             svg = self.selected_svg(corners)
             travel, writing, rotation = self.motion_settings()
+            for stroke in svg.strokes:
+                for point in stroke:
+                    for coordinate in point:
+                        number(coordinate)
             return m1_svg_script(svg.strokes, travel, writing, rotation, ORIENTATIONS[self.orientation.get()],
                                  self.selected_buffered_speed(), number(self.acc.get()),
                                  self.svg_motion.get() == SVG_CP, number(self.svg_speed.get()),
@@ -2019,7 +2075,7 @@ class CalibrationApp:
         project = {"application":"Dobot M1 Zeichenprogramm","version":VERSION,"profile":self.profile_data(),
                    "settings":{k:v.get() for k,v in self.project_variables().items()},
                    "view":{"zoom":self.zoom,"pan":self.pan,"grid":self.grid_on.get(),
-                           "sequence":self.sequence.get(),"travel":self.svg_travel.get(),"simulation_speed":self.sim_rate.get()},
+                           "sequence":self.sequence.get(),"travel":self.svg_travel.get(),"simulation_speed":self.sim_rate.get(),"allow_outside":self.svg_outside.get()},
                    "drawing":None if drawing is None else {"viewBox":drawing.view_box,"strokes":drawing.strokes}}
         self.write(target,json.dumps(project, ensure_ascii=False, allow_nan=False))
 
@@ -2031,13 +2087,14 @@ class CalibrationApp:
             if Path(source).stat().st_size>8_000_000:
                 raise ValueError("Projekt ist zu groß.")
             project = json.loads(Path(source).read_text(encoding="utf-8-sig"))
-            if project["application"]!="Dobot M1 Zeichenprogramm" or project["version"] not in ("2.0", "2.1", VERSION):
+            if project["application"]!="Dobot M1 Zeichenprogramm" or project["version"] not in ("2.0", "2.1", "2.2", VERSION):
                 raise ValueError("Unbekanntes Projektformat.")
             state, view = project["settings"], project["view"]
             variables = self.project_variables()
             if not all(isinstance(state[k],str) for k in variables):
                 raise ValueError("Ungültige Einstellungen.")
-            if (state["svg_rotation"] not in SVG_ROTATIONS or state["shape"] not in (*SHAPES,SVG_MODE)
+            svg_degrees(state["svg_rotation"])
+            if (state["shape"] not in (*SHAPES,SVG_MODE)
                     or state["svg_motion"] not in (SVG_POINTWISE,SVG_BUFFERED,SVG_CP)):
                 raise ValueError("Unbekannter Modus oder Drehwinkel.")
             zoom, pan = float(view["zoom"]), tuple(map(float,view["pan"]))
@@ -2046,6 +2103,9 @@ class CalibrationApp:
             sim_speed = number(view.get("simulation_speed", 1))
             if not 0.25 <= sim_speed <= 8:
                 raise ValueError("Ungültiges Simulationstempo.")
+            allow_outside = view.get("allow_outside", False)
+            if type(allow_outside) is not bool:
+                raise ValueError("Ungültige Freigabe des Außenbereichs.")
             geometry = project["drawing"]
             drawing = None
             if geometry is not None:
@@ -2064,6 +2124,14 @@ class CalibrationApp:
                 if not strokes:
                     raise ValueError("Leere Zeichnung.")
                 drawing = SvgDrawing(box,tuple(strokes))
+            if project["version"] != VERSION and drawing is not None:
+                # Preserve physical geometry of all pre-2.3 placements.
+                old_corners = {key: tuple(number(value) for value in project["profile"]["corners"][key][:2])
+                               for key in "ABCD"}
+                margin = number(state["svg_margin"])
+                old_scale = svg_fit_scale(drawing, old_corners, margin, state["svg_rotation"], inset=0.001)
+                new_reference = svg_fit_scale(drawing, old_corners, margin, 0)
+                state["svg_scale"] = f"{svg_percentage(state['svg_scale']) * old_scale / new_reference:.14g}"
             self.apply_profile(project["profile"])
         except (OSError,ValueError,KeyError,TypeError,OverflowError) as error:
             messagebox.showerror("Projekt öffnen",str(error))
@@ -2075,6 +2143,7 @@ class CalibrationApp:
         for k,var in variables.items():
             var.set(state[k])
         self.zoom,self.pan = zoom,pan
+        self.svg_outside.set(allow_outside)
         self.sim_rate.set(sim_speed)
         self.grid_on.set(view["grid"])
         self.svg_travel.set(view["travel"])
