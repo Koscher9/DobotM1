@@ -1,6 +1,6 @@
-"""Zeichenprogramm 2.1 für den klassischen Dobot M1. Python 3.8+ mit Tkinter.
+"""Zeichenprogramm 2.2 für den klassischen Dobot M1. Python 3.8+ mit Tkinter.
 
-Windows: Dobot_M1_Blattkalibrierung_v2_1.py
+Windows: Dobot_M1_Blattkalibrierung_v2_2.py
 
 Erster Trockenlauf:
 1. Unter Einrichtung das Blattprofil laden. Armorientierung, Referenz und
@@ -55,10 +55,11 @@ MIN_HEIGHT_DIFFERENCE = 0.2
 SHAPES = ("Linie", "Kreis", "Quadrat", "Dreieck")
 CIRCLE_MAX_DEVIATION_MM = 0.03
 SVG_MODE = "SVG"
-VERSION = "2.1"
+VERSION = "2.2"
 VERSION_SUFFIX = "v" + VERSION.replace(".", "_")
 CP_ENDPOINT_XY_MM = 0.12
 CP_ENDPOINT_STABILITY_MM = 0.02
+CP_ENDPOINT_CORRECTION_MAX_MM = 0.5
 SVG_CP = "CP · freie Drehung"
 SVG_ROTATIONS = ("0°", "90°", "180°", "270°")
 SVG_POINTWISE, SVG_BUFFERED = "Punktweise", "Zügig (MOVL)"
@@ -539,7 +540,8 @@ for index, stroke in enumerate(strokes, {start_stroke}):
 
 def buffered_setup(cp, speed, acceleration):
     settings_code = (f"continuous = {cp!r}\nfeed = {speed!r}\naccel = {acceleration!r}\n"
-                     f"cp_xy_limit = {CP_ENDPOINT_XY_MM}\ncp_stability = {CP_ENDPOINT_STABILITY_MM}\n")
+                     f"cp_xy_limit = {CP_ENDPOINT_XY_MM}\ncp_stability = {CP_ENDPOINT_STABILITY_MM}\n"
+                     f"cp_correction_limit = {CP_ENDPOINT_CORRECTION_MAX_MM}\n")
     return settings_code + """from ctypes import byref, c_uint64
 
 from math import hypot
@@ -652,42 +654,82 @@ def move_buffered(points, height, label):
     if index.value <= last:
         raise RuntimeError(label + ": Strichende hat keinen gueltigen Queue-Index.")
     pose = wait_for_queue(index.value, 0, height, label)
-    # The controller reports the executing index. Give feedback a bounded
-    # settling interval and require three consecutive endpoint samples.
+    if continuous:
+        return finish_cp_endpoint(points[-1], height, label)
     deadline = time.monotonic() + 2
     confirmed = 0
-    stable_from = None
-    x, y = points[-1]
+    target = points[-1] + (height, rotation)
     while time.monotonic() < deadline:
-        target = (x, y, height, pose[3] if continuous else rotation)
-        if continuous:
-            dx, dy = pose[0] - x, pose[1] - y
-            accepted = hypot(dx, dy) <= cp_xy_limit and abs(pose[2] - height) <= 0.05
-            if not accepted:
-                stable_from = None
-                confirmed = 0
-            elif stable_from is None or hypot(pose[0] - stable_from[0], pose[1] - stable_from[1]) > cp_stability:
-                stable_from = pose
-                confirmed = 1
-            else:
-                confirmed += 1
-        else:
-            accepted = at_target(pose, target, (0.08, 0.08, 0.05, 0.2))
-            confirmed = confirmed + 1 if accepted else 0
+        confirmed = confirmed + 1 if at_target(pose, target, (0.08, 0.08, 0.05, 0.2)) else 0
         if confirmed >= 3:
-            if continuous and max(abs(dx), abs(dy)) > 0.08:
-                print(label + ": CP-Endpunkt akzeptiert (XY-Abstand %.4f mm, Grenze %.2f mm)."
-                      % (hypot(dx, dy), cp_xy_limit))
             return pose
         time.sleep(0.04)
         pose = drawing_pose(height, label)
-    target = (x, y, height, pose[3] if continuous else rotation)
-    message = (label + ": Strichende nicht erreicht. Soll XYZR=(%.4f, %.4f, %.4f, %.4f), "
-               "Ist XYZR=(%.4f, %.4f, %.4f, %.4f)." % (target + tuple(pose[:4])))
-    if continuous:
-        message += " XY-Abstand %.4f mm, Grenze %.2f mm. Endpunkt muss stabil sein." % (
-            hypot(pose[0] - x, pose[1] - y), cp_xy_limit)
-    raise RuntimeError(message)
+    raise RuntimeError(label + ": MOVL-Strichende nicht erreicht. Soll XYZR=(%.4f, %.4f, %.4f, %.4f), "
+                       "Ist XYZR=(%.4f, %.4f, %.4f, %.4f)." % (target + tuple(pose[:4])))
+
+
+def settled_endpoint(target, height, label, seconds, rotation_target=None):
+    deadline = time.monotonic() + seconds
+    stable_pose = None
+    stable_since = time.monotonic()
+    while time.monotonic() < deadline:
+        pose = drawing_pose(height, label)
+        if (stable_pose is None
+                or hypot(pose[0] - stable_pose[0], pose[1] - stable_pose[1]) > cp_stability
+                or abs(pose[2] - stable_pose[2]) > 0.01
+                or angle_distance(pose[3], stable_pose[3]) > 0.1):
+            stable_pose = pose
+            stable_since = time.monotonic()
+        stable = time.monotonic() - stable_since >= 0.3
+        accurate = (hypot(pose[0] - target[0], pose[1] - target[1]) <= cp_xy_limit
+                    and abs(pose[2] - height) <= 0.05
+                    and (rotation_target is None or angle_distance(pose[3], rotation_target) <= 0.2))
+        if stable and accurate:
+            return pose, True
+        time.sleep(0.05)
+    # A bounded correction requires a settled tool, including Z and R.
+    if time.monotonic() - stable_since < 0.3:
+        raise RuntimeError(label + ": Endpunkt instabil. XYZR=(%.4f, %.4f, %.4f, %.4f)." % tuple(pose[:4]))
+    return pose, False
+
+
+def finish_cp_endpoint(target, height, label):
+    pose, reached = settled_endpoint(target, height, label, 5)
+    if reached:
+        return pose
+    error = hypot(pose[0] - target[0], pose[1] - target[1])
+    if error > cp_correction_limit or abs(pose[2] - height) > 0.05:
+        raise RuntimeError(label + ": CP-Endpunkt ausserhalb Korrekturbereich. "
+                           "Soll XYZ=(%.4f, %.4f, %.4f), Ist XYZR=(%.4f, %.4f, %.4f, %.4f), "
+                           "XY-Abstand %.4f mm, Maximum %.2f mm."
+                           % (target + (height,) + tuple(pose[:4]) + (error, cp_correction_limit)))
+    # Exactly one short MOVL at the end of this stroke, after CP has settled.
+    # Preserve measured R and drawing Z. The target is the original SVG endpoint.
+    print(label + ": Endpunkt einmalig mit MOVL abschliessen (%.4f mm)." % error)
+    correction = dType.PTPCmd()
+    correction.ptpMode = 2
+    correction.x, correction.y = target
+    correction.z, correction.rHead = height, pose[3]
+    correction_r = pose[3]
+    index = c_uint64()
+    previous = motion_index()
+    queue_check(api.SetPTPCmd(byref(correction), 1, byref(index)), label + " - Endpunktkorrektur")
+    if index.value <= previous:
+        raise RuntimeError(label + ": Ungueltiger Index der Endpunktkorrektur.")
+    correction_index = index.value
+    index = c_uint64()
+    queue_check(api.SetWAITCmd(byref(end_marker), 1, byref(index)), label + " - Korrekturabschluss")
+    if index.value <= correction_index:
+        raise RuntimeError(label + ": Ungueltiger Index des Korrekturabschlusses.")
+    wait_for_queue(index.value, 0, height, label)
+    pose, reached = settled_endpoint(target, height, label, 5, correction_r)
+    if not reached:
+        raise RuntimeError(label + ": Endpunktkorrektur erfolglos. "
+                           "Soll XYZ=(%.4f, %.4f, %.4f), Ist XYZR=(%.4f, %.4f, %.4f, %.4f)."
+                           % (target + (height,) + tuple(pose[:4])))
+    return pose
+
 
 
 """
@@ -902,7 +944,7 @@ class CalibrationApp:
         self.redraw_pending = False
 
         self.init_editor()
-        root.title("Dobot M1 · Zeichenprogramm 2.1")
+        root.title("Dobot M1 · Zeichenprogramm 2.2")
         root.geometry("1090x730")
         root.minsize(910, 630)
         root.configure(background="#eef3f8")
@@ -1000,6 +1042,9 @@ class CalibrationApp:
         ttk.Button(profile, text="Profil öffnen", command=self.open_profile).pack(side="left", padx=6)
 
     def build_plot(self, right):
+        # Reserve controls before giving the remaining height to the preview.
+        footer = ttk.Frame(right)
+        footer.pack(side="bottom", fill="x", pady=(5, 0))
         selector = ttk.Frame(right)
         selector.pack(fill="x")
         ttk.Label(selector, text="Motiv").pack(side="left", padx=(0, 6))
@@ -1059,24 +1104,24 @@ class CalibrationApp:
         self.build_dimensions(svg)
         ttk.Checkbutton(svg, text="Fahrwege anzeigen", variable=self.svg_travel).grid(
             row=4, column=0, columnspan=6, sticky="w")
-        self.preview = tk.Canvas(right, bg="#fff", height=270, highlightthickness=1,
+        self.preview = tk.Canvas(right, bg="#fff", height=100, highlightthickness=1,
                                  highlightbackground="#bccbd9", cursor="crosshair")
         self.preview.pack(fill="both", expand=True)
         self.preview.bind("<Configure>", self.schedule_preview)
         self.preview.bind("<Button-1>", self.plot_press)
         self.preview.bind("<B1-Motion>", self.plot_drag)
         self.preview.bind("<ButtonRelease-1>", self.end_plot_drag)
-        ttk.Label(right, textvariable=self.details, wraplength=850, justify="left").pack(anchor="w", pady=(5, 0))
-        ttk.Label(right, textvariable=self.path_details, wraplength=850, justify="left").pack(anchor="w", pady=(3, 0))
+        ttk.Label(footer, textvariable=self.details, wraplength=850, justify="left").pack(anchor="w", pady=(5, 0))
+        ttk.Label(footer, textvariable=self.path_details, wraplength=850, justify="left").pack(anchor="w", pady=(3, 0))
 
-        mode = ttk.Frame(right)
+        mode = ttk.Frame(footer)
         mode.pack(fill="x", pady=(5, 3))
         for label in ("Trockenlauf", "Zeichnen"):
             ttk.Radiobutton(mode, text=label, value=label, variable=self.mode).pack(side="left", padx=(0, 10))
         self.resume_controls = ttk.Frame(mode)
         ttk.Label(self.resume_controls, text="SVG-Export ab Strich").pack(side="left", padx=(12, 4))
         ttk.Entry(self.resume_controls, textvariable=self.svg_start_stroke, width=5).pack(side="left")
-        actions = ttk.Frame(right)
+        actions = ttk.Frame(footer)
         actions.pack(fill="x")
         for text, command in (("M1Studio-Script speichern", self.export_script), ("Script kopieren", self.copy_script)):
             button = ttk.Button(actions, text=text, command=command, style="Primary.TButton")
@@ -1986,7 +2031,7 @@ class CalibrationApp:
             if Path(source).stat().st_size>8_000_000:
                 raise ValueError("Projekt ist zu groß.")
             project = json.loads(Path(source).read_text(encoding="utf-8-sig"))
-            if project["application"]!="Dobot M1 Zeichenprogramm" or project["version"] not in ("2.0", VERSION):
+            if project["application"]!="Dobot M1 Zeichenprogramm" or project["version"] not in ("2.0", "2.1", VERSION):
                 raise ValueError("Unbekanntes Projektformat.")
             state, view = project["settings"], project["view"]
             variables = self.project_variables()
