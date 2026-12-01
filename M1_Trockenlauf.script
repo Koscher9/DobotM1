@@ -1,0 +1,19 @@
+# Klassischer Dobot M1 / M1Studio - Trockenlauf auf Fahrhoehe
+# Hardware-Not-Halt pruefen und Arbeitsbereich freihalten.
+# Arm mit derselben Armorientierung manuell auf den Start auf Fahrhoehe stellen.
+# Linienfahrt erst nach erfolgreichem Trockenlauf und gepruefter Schreibhoehe.
+start = (226.0268, 218.2264, 53.2535, -17.1201)
+current = dType.GetPose(api)
+if current is None or len(current) < 8:
+    raise RuntimeError("Startpose konnte nicht gelesen werden.")
+for axis in range(4, 8):
+    if not abs(current[axis]) < 5000:
+        raise RuntimeError("Gelenkwerte unplausibel. Zustand in M1Studio pruefen.")
+tolerance = (0.2, 0.2, 0.2, 0.2)
+for axis in range(4):
+    if not abs(current[axis] - start[axis]) <= tolerance[axis]:
+        raise RuntimeError("Arm am Start auf Fahrhoehe positionieren und XYZR pruefen.")
+
+dType.SetArmOrientation(api, 0, 1)
+dType.SetPTPCommonParams(api, 1, 1, 1)
+dType.SetPTPCmd(api, 2, 268.7245, 190.3274, 53.2535, -17.1201, 1)

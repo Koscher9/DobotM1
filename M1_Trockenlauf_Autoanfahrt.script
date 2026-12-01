@@ -1,0 +1,65 @@
+# Klassischer Dobot M1 / M1Studio - Trockenlauf
+# Hardware-Not-Halt pruefen. Arbeitsbereich und Anfahrt muessen frei sein.
+# Zeichenlauf erst nach erfolgreichem Trockenlauf und gepruefter Schreibhoehe.
+import time
+
+start = (226.0268, 218.2264, 53.2535, -17.1201)
+orientation = 0
+tolerance = (0.2, 0.2, 0.05, 0.2)
+
+
+def read_pose():
+    pose = dType.GetPose(api)
+    if pose is None or len(pose) < 8 or not all(abs(value) < 5000 for value in pose[:8]):
+        raise RuntimeError("Keine plausible Pose. Zustand in M1Studio pruefen.")
+    if abs(pose[4]) >= 85 or abs(pose[5]) >= 135 or not 10 <= pose[6] <= 235:
+        raise RuntimeError("Gelenk an der Achsgrenze. Aktive Alarme in M1Studio pruefen.")
+    if pose[5] * (1 if orientation == 1 else -1) <= 0:
+        raise RuntimeError("Armorientierung passt nicht zur aktuellen Gelenkstellung.")
+    return pose
+
+
+def at_target(pose, target, window):
+    return all(abs(pose[i] - target[i]) <= window[i] for i in range(4))
+
+
+def move_line(target, label, skip_if_close=False, minimum_z=None):
+    pose = read_pose()
+    if (skip_if_close and at_target(pose, target, tolerance)
+            and (minimum_z is None or pose[2] >= minimum_z)):
+        return
+    # Auch bei sehr kurzen Linien muss sich die Pose erkennbar dem Ziel naehern.
+    window = tuple(min(tolerance[i], max(0.004, abs(pose[i] - target[i]) / 2))
+                   if abs(pose[i] - target[i]) > 0.004 else tolerance[i]
+                   for i in range(4))
+    print(label)
+    dType.SetPTPCmd(api, 2, target[0], target[1], target[2], target[3], 1)
+    confirmed = 0
+    for _ in range(600):
+        time.sleep(0.1)
+        pose = read_pose()
+        if at_target(pose, target, window) and (minimum_z is None or pose[2] >= minimum_z):
+            confirmed += 1
+            if confirmed == 3:
+                return
+        else:
+            confirmed = 0
+    raise RuntimeError(label + ": Ziel nicht bestaetigt. Keine weitere Bewegung gesendet.")
+
+
+current = read_pose()
+time.sleep(0.2)
+resting_pose = read_pose()
+if not at_target(resting_pose, current, (0.05, 0.05, 0.05, 0.05)):
+    raise RuntimeError("Arm bewegt sich noch. Auftrag bei Stillstand starten.")
+current = resting_pose
+# Hoeheren Ausgangspunkt beibehalten. Absenken erfolgt erst direkt am Start.
+approach_z = max(current[2], start[2])
+dType.SetArmOrientation(api, orientation, 1)
+dType.SetPTPCommonParams(api, 1, 1, 1)
+move_line((current[0], current[1], approach_z, current[3]), "Stift auf Anfahrhoehe anheben",
+          True, start[2] - 0.02)
+move_line((start[0], start[1], approach_z, start[3]), "Startpunkt anfahren", True)
+move_line(start, "Fahrhoehe am Start einstellen", True)
+move_line((268.7245, 190.3274, 53.2535, -17.1201), "Trockenlauf")
+print("Fertig")
