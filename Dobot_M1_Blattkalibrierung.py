@@ -1,6 +1,6 @@
-"""Zeichenprogramm 2.4 für den klassischen Dobot M1. Python 3.8+ mit Tkinter.
+"""Zeichenprogramm 2.5 für den klassischen Dobot M1. Python 3.8+ mit Tkinter.
 
-Windows: Dobot_M1_Blattkalibrierung_v2_4.py
+Windows: Dobot_M1_Blattkalibrierung.py (ältere Versionen: git tag, z. B. git checkout v2.4)
 
 Erster Trockenlauf:
 1. Unter Einrichtung das Blattprofil laden. Armorientierung, Referenz und
@@ -45,6 +45,8 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from svg_optimierung import MERGE_MM as SVG_MERGE_MM, MIN_STROKE_MM, SIMPLIFY_MM as SVG_SIMPLIFY_MM, optimize_strokes
+
 
 CORNERS = ("A · oben links", "B · oben rechts", "C · unten links", "D · unten rechts")
 ORDERS = ("A–B–D–C", "A–B–C–D", "A–C–B–D")
@@ -55,7 +57,7 @@ MIN_HEIGHT_DIFFERENCE = 0.2
 SHAPES = ("Linie", "Kreis", "Quadrat", "Dreieck")
 CIRCLE_MAX_DEVIATION_MM = 0.03
 SVG_MODE = "SVG"
-VERSION = "2.4"
+VERSION = "2.5"
 VERSION_SUFFIX = "v" + VERSION.replace(".", "_")
 CP_ENDPOINT_XY_MM = 0.12
 CP_ENDPOINT_STABILITY_MM = 0.02
@@ -542,10 +544,7 @@ def m1_svg_script(strokes, travel_z, write_z, rotation, orientation, buffered_sp
         if not (1 <= acceleration <= (60 if cp else 5)) or cp and not 1 <= buffered_speed <= 20:
             raise ValueError("Bewegungsparameter außerhalb des Bereichs.")
         setup = buffered_setup(cp, buffered_speed, acceleration)
-        result = "end_pose = " if cp else ""
-        traverse = f"    {result}move_buffered(stroke[1:], height, label)\n"
-    lift_target = "(end_pose[0], end_pose[1], travel_z, end_pose[3])" if cp else "last + (travel_z, rotation)"
-    contour = f"""strokes = (
+    header = f"""strokes = (
 {drawing}
 )
 travel_z = {travel_z:.4f}
@@ -553,7 +552,30 @@ write_z = {repr(write_z)}
 rotation = {rotation:.4f}
 safe_z = travel_z - 0.02
 
-for index, stroke in enumerate(strokes, {start_stroke}):
+"""
+    if setup:
+        # Anheben, Leerfahrt und Absenken laufen als eine Folge durch die Befehlsqueue.
+        # Geprüft wird laufend, dass der Stift abseits von Strichende und -anfang oben ist.
+        contour = header + f"""for position, stroke in enumerate(strokes):
+    index = position + {start_stroke}
+    label = "SVG-Strich %d/%d" % (index, {total_strokes})
+    phase = label
+    print(label)
+    if position == 0 and write_z is not None:
+        move_line(stroke[0] + (write_z, rotation), label + " - Stift absenken", xy_tolerance=0.08, verbose=False)
+    height = travel_z if write_z is None else write_z
+    end_pose = move_buffered(stroke[1:], height, label)
+    last_completed_stroke = index
+    print(label + " vollstaendig abgeschlossen")
+    following = strokes[position + 1][0] if position + 1 < len(strokes) else None
+    transit(end_pose, following, label)
+"""
+        return m1_program(remaining_strokes[0][0], travel_z, write_z, rotation, orientation,
+                          "SVG (CP)" if cp else "SVG (MOVL)", 0.08, contour,
+                          require_travel_height=True, setup=setup, velocity_ratio=1 if cp else buffered_speed,
+                          acceleration_ratio=1 if cp else acceleration)
+    lift_target = "last + (travel_z, rotation)"
+    contour = header + f"""for index, stroke in enumerate(strokes, {start_stroke}):
     label = "SVG-Strich %d/%d" % (index, {total_strokes})
     phase = label
     print(label)
@@ -571,9 +593,8 @@ for index, stroke in enumerate(strokes, {start_stroke}):
     print(label + " vollstaendig abgeschlossen")
 """
     return m1_program(remaining_strokes[0][0], travel_z, write_z, rotation, orientation,
-                      "SVG (CP)" if cp else ("SVG (MOVL)" if setup else SVG_MODE), 0.08, contour,
-                      require_travel_height=True, setup=setup, velocity_ratio=1 if cp else buffered_speed or point_speed,
-                      acceleration_ratio=1 if cp else acceleration)
+                      SVG_MODE, 0.08, contour, require_travel_height=True,
+                      velocity_ratio=point_speed, acceleration_ratio=acceleration)
 
 
 def buffered_setup(cp, speed, acceleration):
@@ -774,6 +795,75 @@ def finish_cp_endpoint(target, height, label):
     return pose
 
 
+# Radius um Strichende und Strichanfang, in dem der Stift unter Fahrhoehe sein darf.
+transit_radius = 0.5
+
+
+def transit(end_pose, following, label):
+    # Anheben, Leerfahrt und Absenken ohne Zwischenstopps als eine Queue-Folge.
+    global phase, last_target
+    phase = label + " - Stiftwechsel"
+    moves = []
+    if write_z is not None:
+        lift_r = end_pose[3] if continuous else rotation
+        moves.append(((end_pose[0], end_pose[1], travel_z, lift_r), "Stift anheben"))
+    if following is not None:
+        moves.append((following + (travel_z, rotation), "Anfahrt"))
+        if write_z is not None:
+            moves.append((following + (write_z, rotation), "Stift absenken"))
+    if not moves:
+        return
+    previous = motion_index()
+    for target, name in moves:
+        last_target = target
+        ptp.x, ptp.y, ptp.z, ptp.rHead = target
+        index = c_uint64()
+        queue_check(api.SetPTPCmd(byref(ptp), 1, byref(index)), label + " - " + name)
+        if index.value <= previous:
+            raise RuntimeError(label + " - " + name + ": Ungueltiger Queue-Index.")
+        previous = index.value
+    marker = c_uint64()
+    queue_check(api.SetWAITCmd(byref(end_marker), 1, byref(marker)), label + " - Stiftwechsel vormerken")
+    if marker.value <= previous:
+        raise RuntimeError(label + ": Stiftwechsel hat keinen gueltigen Queue-Index.")
+    pen_zones = [end_pose[:2]] + ([following] if following is not None else [])
+    deadline = time.monotonic() + 60
+    absolute_deadline = time.monotonic() + 900
+    previous_index = -1
+    previous_xy = None
+    while True:
+        completed = motion_index()
+        pose = read_pose()
+        if pose[2] < safe_z and all(hypot(pose[0] - p[0], pose[1] - p[1]) > transit_radius for p in pen_zones):
+            raise RuntimeError(label + ": Stift waehrend der Leerfahrt unter Fahrhoehe "
+                               "(Z %.4f mm bei X %.4f, Y %.4f)." % (pose[2], pose[0], pose[1]))
+        if completed >= marker.value:
+            break
+        now = time.monotonic()
+        if now >= absolute_deadline:
+            raise RuntimeError(label + ": Stiftwechsel nicht innerhalb von 15 Minuten beendet.")
+        if (completed > previous_index or previous_xy is None
+                or max(abs(pose[i] - previous_xy[i]) for i in (0, 1, 2)) > 0.03):
+            previous_index = completed
+            previous_xy = pose[:3]
+            deadline = now + 60
+        elif now >= deadline:
+            raise RuntimeError(label + ": Befehlsqueue macht beim Stiftwechsel keinen Fortschritt "
+                               "(Index %d / %d)." % (completed, marker.value))
+        time.sleep(0.025)
+    target = moves[-1][0]
+    confirmed = 0
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        confirmed = confirmed + 1 if at_target(pose, target, (0.08, 0.08, 0.05, 0.2)) else 0
+        if confirmed >= 3:
+            return
+        time.sleep(0.04)
+        pose = read_pose()
+    raise RuntimeError(label + ": Stiftwechsel nicht bestaetigt. Soll XYZR=(%.4f, %.4f, %.4f, %.4f), "
+                       "Ist XYZR=(%.4f, %.4f, %.4f, %.4f)." % (tuple(target) + tuple(pose[:4])))
+
+
 
 """
 
@@ -947,7 +1037,7 @@ def move_line(target, label, skip_if_close=False, minimum_z=None, xy_tolerance=0
     previous_pose = pose
     absolute_deadline = time.monotonic() + 900
     while time.monotonic() < min(deadline, absolute_deadline):
-        time.sleep(0.1)
+        time.sleep(0.05)
         pose = read_pose()
         if not at_target(pose, previous_pose, (0.03, 0.03, 0.03, 0.1)):
             previous_pose = pose
@@ -1090,6 +1180,9 @@ class CalibrationApp:
         self.svg_speed = tk.StringVar(value="1")
         self.svg_placement = None
         self.svg_drag = None
+        self.svg_optimize = tk.BooleanVar(value=True)
+        self.svg_min_stroke = tk.StringVar(value=f"{MIN_STROKE_MM:g}")
+        self.svg_optimized_key = self.svg_optimized = self.svg_opt_stats = None
         self.center = [tk.StringVar(), tk.StringVar()]
         self.size = tk.StringVar(value="20")
         self.angle = tk.StringVar(value="0")
@@ -1113,7 +1206,7 @@ class CalibrationApp:
         self.redraw_pending = False
 
         self.init_editor()
-        root.title("Dobot M1 · Zeichenprogramm 2.4")
+        root.title(f"Dobot M1 · Zeichenprogramm {VERSION}")
         root.geometry("1090x730")
         root.minsize(910, 630)
         root.configure(background="#eef3f8")
@@ -1154,7 +1247,8 @@ class CalibrationApp:
         for variable in (self.order, self.travel_z, self.write_z, self.rotation, self.orientation,
                          self.mode, self.svg_start_stroke, self.shape, *self.center, self.size, self.angle,
                          self.svg_margin, self.svg_scale, self.svg_rotation, self.svg_travel,
-                         self.svg_right, self.svg_down, self.svg_motion, self.svg_speed, self.svg_outside):
+                         self.svg_right, self.svg_down, self.svg_motion, self.svg_speed, self.svg_outside,
+                         self.svg_optimize, self.svg_min_stroke):
             variable.trace_add("write", self.schedule_preview)
         self.shape.trace_add("write", self.show_shape_controls)
         self.svg_motion.trace_add("write", self.show_speed_controls)
@@ -1275,6 +1369,12 @@ class CalibrationApp:
             row=6, column=0, columnspan=8, sticky="w")
         ttk.Checkbutton(svg, text="Fahrwege anzeigen", variable=self.svg_travel).grid(
             row=4, column=0, columnspan=6, sticky="w")
+        optimize = ttk.Frame(svg)
+        optimize.grid(row=7, column=0, columnspan=8, sticky="w")
+        ttk.Checkbutton(optimize, text="Bahn optimieren (Reihenfolge, Ausdünnen, Zusammenfassen)",
+                        variable=self.svg_optimize).pack(side="left")
+        ttk.Label(optimize, text="Mini-Striche unter [mm] weglassen").pack(side="left", padx=(10, 4))
+        ttk.Entry(optimize, textvariable=self.svg_min_stroke, width=5).pack(side="left")
         self.preview = tk.Canvas(right, bg="#fff", height=100, highlightthickness=1,
                                  highlightbackground="#bccbd9", cursor="crosshair")
         self.preview.pack(fill="both", expand=True)
@@ -1356,6 +1456,7 @@ class CalibrationApp:
         self.history.clear()
         self.future.clear()
         self.svg_cache_key = None
+        self.svg_optimized_key = None
         self.svg_drawing = drawing
         self.svg_name.set(Path(path).name)
         self.fit_object(True)
@@ -1417,13 +1518,53 @@ class CalibrationApp:
     def selected_svg(self, corners, preview=False):
         if self.svg_drawing is None:
             raise ValueError("Eine SVG-Zeichnung öffnen.")
-        key = (id(self.svg_drawing), tuple(corners.items()), self.transform(), preview, self.svg_outside.get())
+        key = (id(self.svg_drawing), tuple(corners.items()), self.transform(), preview, self.svg_outside.get(),
+               self.svg_optimize.get(), self.svg_min_stroke.get())
         if self.svg_cache_key != key:
-            value = place_svg(self.svg_drawing, corners, number(self.svg_margin.get()),
+            value = place_svg(self.optimized_drawing(corners), corners, number(self.svg_margin.get()),
                               svg_percentage(self.svg_scale.get()), self.svg_rotation.get(),
                               (number(self.svg_right.get()), number(self.svg_down.get())), preview or self.svg_outside.get())
             self.svg_cache_key, self.svg_cache_value = key, value
         return self.svg_cache_value
+
+    def optimized_drawing(self, corners):
+        """Optimiert die SVG in ihren eigenen Einheiten; die mm-Toleranzen werden umgerechnet.
+
+        Verschieben und Drehen ändern das Ergebnis nicht, daher hängt der Cache nur
+        vom Maßstab ab und das Ziehen in der Vorschau bleibt flüssig.
+        """
+        drawing = self.svg_drawing
+        if not self.svg_optimize.get():
+            return drawing
+        minimum = number(self.svg_min_stroke.get())
+        if not 0 <= minimum <= 5:
+            raise ValueError("Mindestlänge für Mini-Striche von 0 bis 5 mm eingeben.")
+        scale = (svg_fit_scale(drawing, corners, number(self.svg_margin.get()), 0)
+                 * svg_percentage(self.svg_scale.get()) / 100)
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError("SVG-Größe kann nicht dargestellt werden.")
+        key = (id(drawing), scale, minimum)
+        if self.svg_optimized_key != key:
+            strokes, stats = optimize_strokes(
+                drawing.strokes, simplify_mm=SVG_SIMPLIFY_MM / scale, merge_mm=SVG_MERGE_MM / scale,
+                min_stroke_mm=minimum / scale)
+            self.svg_optimized_key = key
+            self.svg_optimized = SvgDrawing(drawing.view_box, strokes)
+            self.svg_opt_stats = (stats, scale)
+        return self.svg_optimized
+
+    def optimization_summary(self):
+        if not self.svg_optimize.get() or not self.svg_opt_stats:
+            return " · Bahnoptimierung aus"
+        stats, scale = self.svg_opt_stats
+        text = (f" · optimiert: {stats.strokes_before}→{stats.strokes_after} Striche, "
+                f"{stats.points_before}→{stats.points_after} Punkte, Leerfahrt "
+                f"{stats.travel_before * scale:.0f}→{stats.travel_after * scale:.0f} mm")
+        if stats.merged:
+            text += f", {stats.merged}× ohne Absetzen verbunden"
+        if stats.removed_short:
+            text += f", {stats.removed_short} Mini-Striche weggelassen"
+        return text
 
     def selected_buffered_speed(self):
         cp = self.svg_motion.get() == SVG_CP
@@ -1487,7 +1628,8 @@ class CalibrationApp:
             length = sum(math.dist(a, b) for stroke in svg.strokes for a, b in zip(stroke, stroke[1:]))
             self.details.set(f"SVG-Fläche {svg.width:.1f} × {svg.height:.1f} mm · "
                              f"{len(svg.strokes)} Striche · {sum(map(len, svg.strokes))} Punkte · {length:.1f} mm Zeichenweg · "
-                             f"{sum(math.dist(a[-1], b[0]) for a,b in zip(svg.strokes,svg.strokes[1:])):.1f} mm Leerfahrt")
+                             f"{sum(math.dist(a[-1], b[0]) for a,b in zip(svg.strokes,svg.strokes[1:])):.1f} mm Leerfahrt"
+                             + self.optimization_summary())
         else:
             length = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
             self.details.set(f"Umriss {order} · Bahnlänge {length:.2f} mm")
@@ -2217,7 +2359,8 @@ class CalibrationApp:
         project = {"application":"Dobot M1 Zeichenprogramm","version":VERSION,"profile":self.profile_data(),
                    "settings":{k:v.get() for k,v in self.project_variables().items()},
                    "view":{"zoom":self.zoom,"pan":self.pan,"grid":self.grid_on.get(),
-                           "sequence":self.sequence.get(),"travel":self.svg_travel.get(),"simulation_speed":self.sim_rate.get(),"allow_outside":self.svg_outside.get()},
+                           "sequence":self.sequence.get(),"travel":self.svg_travel.get(),"simulation_speed":self.sim_rate.get(),"allow_outside":self.svg_outside.get(),
+                           "optimize":self.svg_optimize.get(),"min_stroke":self.svg_min_stroke.get()},
                    "drawing":None if drawing is None else {"viewBox":drawing.view_box,"strokes":drawing.strokes}}
         self.write(target,json.dumps(project, ensure_ascii=False, allow_nan=False))
 
@@ -2229,7 +2372,7 @@ class CalibrationApp:
             if Path(source).stat().st_size>8_000_000:
                 raise ValueError("Projekt ist zu groß.")
             project = json.loads(Path(source).read_text(encoding="utf-8-sig"))
-            if project["application"]!="Dobot M1 Zeichenprogramm" or project["version"] not in ("2.0", "2.1", "2.2", "2.3", VERSION):
+            if project["application"]!="Dobot M1 Zeichenprogramm" or project["version"] not in ("2.0", "2.1", "2.2", "2.3", "2.4", VERSION):
                 raise ValueError("Unbekanntes Projektformat.")
             state, view = project["settings"], project["view"]
             variables = self.project_variables()
@@ -2248,6 +2391,11 @@ class CalibrationApp:
             allow_outside = view.get("allow_outside", False)
             if type(allow_outside) is not bool:
                 raise ValueError("Ungültige Freigabe des Außenbereichs.")
+            # Projekte vor 2.5 kennen keine Bahnoptimierung: dort exakt wie gespeichert zeichnen.
+            optimize = view.get("optimize", False)
+            min_stroke = view.get("min_stroke", f"{MIN_STROKE_MM:g}")
+            if type(optimize) is not bool or not isinstance(min_stroke, str):
+                raise ValueError("Ungültige Einstellungen der Bahnoptimierung.")
             geometry = project["drawing"]
             drawing = None
             if geometry is not None:
@@ -2281,11 +2429,14 @@ class CalibrationApp:
         self.live_enabled.set(False)
         self.connection_changed()
         self.svg_cache_key = None
+        self.svg_optimized_key = None
         self.svg_drawing = drawing
         for k,var in variables.items():
             var.set(state[k])
         self.zoom,self.pan = zoom,pan
         self.svg_outside.set(allow_outside)
+        self.svg_optimize.set(optimize)
+        self.svg_min_stroke.set(min_stroke)
         self.sim_rate.set(sim_speed)
         self.grid_on.set(view["grid"])
         self.svg_travel.set(view["travel"])

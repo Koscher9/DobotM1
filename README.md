@@ -108,3 +108,23 @@ tools/probe.py     Analyse
 tools/direct_z.py  kontrollierter Z-Test
 jog.py             Start der Oberfläche
 ```
+
+## Zeichenprogramm (Blattkalibrierung + SVG)
+
+```powershell
+py -3 .\Dobot_M1_Blattkalibrierung.py
+```
+
+Erzeugt M1Studio-Scripts zum Zeichnen von SVG-Mittellinien auf einem eingelernten Blatt.
+`svg_optimierung.py` muss im selben Ordner liegen.
+
+- **Versionen** stehen als Git-Tags (`v1.0`, `v2.0` … `v2.4`, ab jetzt neue). Alte Version holen:
+  `git show v2.4:Dobot_M1_Blattkalibrierung.py > alt.py`
+- **Bahn optimieren** (ab 2.5, Standard an): Punkte ausdünnen (0,05 mm), Mini-Striche weglassen,
+  Strichreihenfolge und -richtung für kurze Leerfahrten wählen, direkt anschließende Striche ohne
+  Absetzen verbinden. Ältere Projekte öffnen ohne Optimierung, damit sie gleich bleiben.
+- **Zügig (MOVL) und CP** (ab 2.5): Anheben, Leerfahrt und Absenken laufen als eine Queue-Folge
+  ohne Zwischenstopps. Das Script bricht ab, wenn der Stift abseits von Strichende/-anfang unter
+  Fahrhöhe ist. Der Modus „Punktweise“ bleibt unverändert der vorsichtige Prüfmodus.
+- Tests ohne Roboter: `py -3 -m pytest tests/test_zeichenprogramm.py` führt die erzeugten Scripts
+  gegen einen simulierten M1 aus.
