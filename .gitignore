@@ -12,7 +12,4 @@ Thumbs.db
 .vscode/
 
 # Bilder mit echten Personen, nicht ins öffentliche Repo
-1 Orginalbilder/
-2 Aquarelbild/
-3 Linien Zeichnung/
-4 SVG Bild/
+bilder/

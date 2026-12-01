@@ -13,10 +13,10 @@ from pathlib import Path
 
 import pytest
 
-import svg_optimierung as opt
+import Dobot_M1_SVG_Optimierung as opt
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("zeichenprogramm", ROOT / "Dobot_M1_Blattkalibrierung.py")
+spec = importlib.util.spec_from_file_location("zeichenprogramm", ROOT / "Dobot_M1_Zeichenprogramm.py")
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)
 

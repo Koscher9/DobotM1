@@ -33,7 +33,7 @@ PC und Roboter müssen im gleichen Netz liegen. Die URI steht in `config.py`.
 ## Jog-Oberfläche
 
 ```powershell
-py -3 jog.py
+py -3 Dobot_M1_Jog.py
 ```
 
 Funktionen:
@@ -65,7 +65,7 @@ py -3 .\tools\direct_z.py down --ms 100
 Die GUI startest du separat:
 
 ```powershell
-py -3 .\jog.py
+py -3 .\Dobot_M1_Jog.py
 ```
 
 Das Terminal meldet den Start; im Fenster auf **Verbinden** klicken, **Gelenke (J1–J4)** wählen und zum Joggen die jeweilige Taste kurz gedrückt halten. Loslassen stoppt. Erscheint kein Fenster oder kehrt PowerShell sofort zur Eingabe zurück, ist die GUI nicht gestartet — dann die komplette Fehlermeldung aus dem Terminal sichern.
@@ -106,7 +106,15 @@ dobot/logger.py    JSONL-Frames
 ui/jog_app.py      Tkinter
 tools/probe.py     Analyse
 tools/direct_z.py  kontrollierter Z-Test
-jog.py             Start der Oberfläche
+Dobot_M1_Jog.py    Start der Oberfläche
+
+Dobot_M1_Zeichenprogramm.py   Zeichenprogramm (Blatt einlernen, SVG platzieren, M1Studio-Script)
+Dobot_M1_SVG_Optimierung.py   Bahnoptimierung für das Zeichenprogramm
+profile/           aktuelle Blattprofile (Profil öffnen im Zeichenprogramm)
+archiv/            alte Profile und frühe M1Studio-Testscripts
+bilder/            Motive, nicht im Git (Fotos echter Personen); pro Motiv ein Ordner:
+                   <Motiv>_1_Original, _2_Aquarell, _3_Linien, _4_Plotter.svg
+tests/             Tests, u. a. Zeichenprogramm gegen simulierten M1
 ```
 
 ## Zeichenprogramm (Blattkalibrierung + SVG)
@@ -116,7 +124,7 @@ py -3 .\Dobot_M1_Blattkalibrierung.py
 ```
 
 Erzeugt M1Studio-Scripts zum Zeichnen von SVG-Mittellinien auf einem eingelernten Blatt.
-`svg_optimierung.py` muss im selben Ordner liegen.
+`Dobot_M1_SVG_Optimierung.py` muss im selben Ordner liegen.
 
 - **Versionen** stehen als Git-Tags (`v1.0`, `v2.0` … `v2.4`, ab jetzt neue). Alte Version holen:
   `git show v2.4:Dobot_M1_Blattkalibrierung.py > alt.py`

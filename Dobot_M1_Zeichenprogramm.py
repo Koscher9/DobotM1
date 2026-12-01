@@ -1,6 +1,6 @@
 """Zeichenprogramm 2.5 für den klassischen Dobot M1. Python 3.8+ mit Tkinter.
 
-Windows: Dobot_M1_Blattkalibrierung.py (ältere Versionen: git tag, z. B. git checkout v2.4)
+Windows: Dobot_M1_Zeichenprogramm.py (bis v2.4 hieß die Datei Dobot_M1_Blattkalibrierung.py; alte Versionen über git tag)
 
 Erster Trockenlauf:
 1. Unter Einrichtung das Blattprofil laden. Armorientierung, Referenz und
@@ -45,7 +45,7 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from svg_optimierung import MERGE_MM as SVG_MERGE_MM, MIN_STROKE_MM, SIMPLIFY_MM as SVG_SIMPLIFY_MM, optimize_strokes
+from Dobot_M1_SVG_Optimierung import MERGE_MM as SVG_MERGE_MM, MIN_STROKE_MM, SIMPLIFY_MM as SVG_SIMPLIFY_MM, optimize_strokes
 
 
 CORNERS = ("A · oben links", "B · oben rechts", "C · unten links", "D · unten rechts")
