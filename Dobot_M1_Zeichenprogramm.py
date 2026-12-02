@@ -274,6 +274,17 @@ def outline(corners, order):
     raise ValueError("Der Umriss kreuzt sich oder hat keine Fläche. Eckreihenfolge prüfen.")
 
 
+def corners_need_swap(corners):
+    """True, wenn C und D vertauscht eingelernt wurden (A, B, C, D reihum statt C unten links).
+
+    Dann kreuzt sich der Umriss A–B–D–C, A–B–C–D dagegen nicht.
+    """
+    a, b, c, d = (corners[key] for key in "ABCD")
+    abdc_crosses = segment_crosses(a, b, d, c) or segment_crosses(b, d, c, a)
+    abcd_crosses = segment_crosses(a, b, c, d) or segment_crosses(b, c, d, a)
+    return abdc_crosses and not abcd_crosses
+
+
 def inside(point, polygon):
     x, y = point
     result = False
@@ -1218,6 +1229,7 @@ class CalibrationApp:
         self.drag_endpoint = None
         self.plot = None
         self.polygon = None
+        self.corners_swapped = False
         self.redraw_pending = False
 
         self.init_editor()
@@ -1498,6 +1510,10 @@ class CalibrationApp:
                 points[key] = xy(var.get() for var in row[:2])
             except ValueError:
                 pass
+        self.corners_swapped = False
+        if len(points) == 4 and corners_need_swap(points):
+            points["C"], points["D"] = points["D"], points["C"]
+            self.corners_swapped = True
         return points
 
     def line_points(self):
@@ -1648,6 +1664,8 @@ class CalibrationApp:
         else:
             length = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
             self.details.set(f"Umriss {order} · Bahnlänge {length:.2f} mm")
+        if self.corners_swapped:
+            self.details.set(self.details.get() + " · Ecken C und D waren vertauscht und wurden automatisch getauscht")
         state = "disabled"
         self.path_details.set("")
         if not geometry_error:

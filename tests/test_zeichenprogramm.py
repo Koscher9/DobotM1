@@ -262,3 +262,10 @@ def test_svg_paths_inside_group_inherit_pen_attributes():
 def test_svg_groups_with_transform_or_wrong_pen_are_rejected(svg):
     with pytest.raises(ValueError):
         app.parse_svg(svg)
+
+
+def test_swapped_corners_c_and_d_are_detected():
+    taught_in_circle = {"A": (210, 24), "B": (375, 36), "C": (372, -75), "D": (185, -87)}
+    correct = {"A": (210, 24), "B": (375, 36), "C": (185, -87), "D": (372, -75)}
+    assert app.corners_need_swap(taught_in_circle)
+    assert not app.corners_need_swap(correct)
