@@ -242,3 +242,23 @@ def test_dry_run_stays_at_travel_height(fake_clock, cp):
 def test_resume_from_stroke(fake_clock):
     trace = run_script(STROKES, WRITE, buffered_speed=2, acceleration=2, start_stroke=2)
     assert drawn_strokes(trace, WRITE) == [tuple(s) for s in STROKES[1:]]
+
+
+# ---------------------------------------------------------------- SVG-Import
+
+def test_svg_paths_inside_group_inherit_pen_attributes():
+    data = (b'<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" viewBox="0 0 210 297">'
+            b'<g fill="none" stroke="black" stroke-width="0.5"><path d="M 1 1 L 5 5"/>'
+            b'<g><path d="M 10 10 L 20 10"/></g></g></svg>')
+    drawing = app.parse_svg(data)
+    assert drawing.strokes == (((1.0, 1.0), (5.0, 5.0)), ((10.0, 10.0), (20.0, 10.0)))
+
+
+@pytest.mark.parametrize("svg", [
+    b'<svg viewBox="0 0 10 10"><g transform="scale(2)" fill="none" stroke="black"><path d="M 1 1 L 2 2"/></g></svg>',
+    b'<svg viewBox="0 0 10 10"><g stroke="black"><path d="M 1 1 L 2 2"/></g></svg>',
+    b'<svg viewBox="0 0 10 10"><g fill="none" stroke="red"><path d="M 1 1 L 2 2"/></g></svg>',
+])
+def test_svg_groups_with_transform_or_wrong_pen_are_rejected(svg):
+    with pytest.raises(ValueError):
+        app.parse_svg(svg)

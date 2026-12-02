@@ -186,14 +186,29 @@ def parse_svg(data):
     left, top, width, height = view_box
     strokes = []
     point_count = 0
-    path_attributes = {"d", "id", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin"}
-    for element in root:
-        if element.tag in (namespace + "title", namespace + "desc"):
-            continue
-        if (element.tag != namespace + "path" or len(element)
-                or set(element.attrib) - path_attributes
-                or element.get("fill") != "none" or element.get("stroke", "").lower() not in ("#000000", "#000", "black")):
-            raise ValueError("Erwartet werden schwarze Mittellinien-Pfade mit fill=\"none\" direkt in der SVG.")
+    style_attributes = {"id", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin"}
+    path_attributes = style_attributes | {"d"}
+
+    def pen_paths(parent, fill, stroke, depth=0):
+        # Gruppen (<g>) dürfen fill/stroke an ihre Pfade vererben, aber nichts verschieben oder skalieren.
+        for element in parent:
+            if element.tag in (namespace + "title", namespace + "desc"):
+                continue
+            if element.tag == namespace + "g" and depth < 10:
+                if set(element.attrib) - style_attributes:
+                    raise ValueError("SVG-Gruppen dürfen nur Stiftangaben enthalten, kein transform. "
+                                     "Bitte den Mittellinien-Export nutzen.")
+                yield from pen_paths(element, element.get("fill", fill), element.get("stroke", stroke), depth + 1)
+                continue
+            if (element.tag != namespace + "path" or len(element)
+                    or set(element.attrib) - path_attributes
+                    or element.get("fill", fill) != "none"
+                    or element.get("stroke", stroke).lower() not in ("#000000", "#000", "black")):
+                raise ValueError("Erwartet werden schwarze Mittellinien-Pfade mit fill=\"none\" "
+                                 "(direkt oder in einer Gruppe <g>).")
+            yield element
+
+    for element in pen_paths(root, None, ""):
         try:
             stroke = svg_stroke(element.get("d", ""))
         except ValueError as error:
